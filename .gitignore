@@ -1,0 +1,31 @@
+# ========================
+# CUTBACK ROOT GITIGNORE
+# ========================
+
+# Environments & Secrets (CRITICAL)
+.env
+.env.*
+!.env.example
+
+# OS Generated Files
+.DS_Store
+Thumbs.db
+
+# Python / Backend
+backend/venv/
+# <-- ADD THIS! (Our isolated ClickHouse server)
+backend/mcp_venv/       
+backend/__pycache__/
+backend/*.pyc
+backend/.pytest_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/dist-ssr/
+# <-- ADD THIS (Catches npm-debug.log, etc.)
+frontend/*.log          
+
+# IDEs
+.vscode/
+.idea/
