@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { Activity, AlertTriangle, Search, Loader2, BarChart3, Bot, Tv } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -16,6 +16,23 @@ function App() {
   const [chartData, setChartData] = useState<ChartDataPoint[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedEpisode, setSelectedEpisode] = useState<string>('E06');
+  const [availableEpisodes, setAvailableEpisodes] = useState<string[]>([]);
+
+  useEffect(() => {
+    const fetchEpisodes = async () => {
+      try {
+        const res = await fetch('http://127.0.0.1:8000/api/episodes');
+        const data = await res.json();
+        setAvailableEpisodes(data.episodes);
+        if (data.episodes.length > 0) {
+          setSelectedEpisode(data.episodes[1] || data.episodes[0]); // Default to E06 if available
+        }
+      } catch (err) {
+        console.error("Failed to load episodes from ClickHouse", err);
+      }
+    };
+    fetchEpisodes();
+  }, []);
 
   const runInvestigation = async () => {
     setLoading(true);
@@ -65,12 +82,14 @@ function App() {
               <select 
                 value={selectedEpisode}
                 onChange={(e) => setSelectedEpisode(e.target.value)}
-                disabled={loading}
+                disabled={loading || availableEpisodes.length === 0}
                 className="bg-transparent text-white font-medium focus:outline-none cursor-pointer disabled:opacity-50"
               >
-                {/* Added background colors to the options */}
-                <option value="E05" className="bg-gray-900 text-white">Episode 05 (Control)</option>
-                <option value="E06" className="bg-gray-900 text-white">Episode 06 (Anomaly)</option>
+                {availableEpisodes.map((ep) => (
+                  <option key={ep} value={ep} className="bg-gray-900 text-white">
+                    Episode {ep.replace('E', '')}
+                  </option>
+                ))}
               </select>
             </div>
             

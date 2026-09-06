@@ -49,3 +49,22 @@ async def investigate(request: InvestigateRequest):
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/episodes")
+def get_episodes():
+    try:
+        client = clickhouse_connect.get_client(
+            host=os.getenv("CLICKHOUSE_HOST"),
+            port=int(os.getenv("CLICKHOUSE_PORT", 8443)),
+            username=os.getenv("CLICKHOUSE_USER"),
+            password=os.getenv("CLICKHOUSE_PASSWORD"),
+            secure=True
+        )
+        
+        # Dynamically fetch unique episodes from the database
+        result = client.query("SELECT DISTINCT episode_id FROM episodes ORDER BY episode_id")
+        episodes = [row[0] for row in result.result_rows]
+        
+        return {"episodes": episodes}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))

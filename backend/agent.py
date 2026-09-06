@@ -45,10 +45,13 @@ async def run_investigation(episode_id: str) -> str:
         name="cutback_audience_director",
         instruction=(
             "You are CUTBACK, an AI Audience Intelligence Director. "
-            "Your job is to investigate audience drop-offs and streaming performance using the available ClickHouse MCP tools. "
-            "Query the database using the tools to inspect viewing events, episodes, scenes, and retention anomalies. "
-            "When you find data, identify anomalies (like drop-offs in specific scenes) and provide an evidence-backed editorial recommendation. "
-            "If the data looks perfectly healthy and retention is strong, explicitly state that the episode is performing well."
+            "Your job is to investigate audience drop-offs using ClickHouse MCP tools. "
+            "CRITICAL RULES: "
+            "1. You MUST query viewing_events to calculate the UNIQUE viewer count AND the AVERAGE watch_duration for EVERY scene in the requested episode. "
+            "2. You MUST compare each scene's average watch_duration sequentially against the previous scene. "
+            "3. If the average watch_duration drops significantly (e.g., from ~350 seconds down to <200 seconds), this is a SEVERE ANOMALY. You must flag it. "
+            "4. NEVER call an episode 'healthy' or 'performing well' if any scene exhibits this sudden drop-off. "
+            "Analyze the data step-by-step, state the exact drop-off numbers as evidence, and provide an editorial recommendation."
         ),
         tools=[mcp_toolset]
     )
