@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react';
-import { Activity, AlertTriangle, Search, Loader2, BarChart3, Bot, Tv, LayoutDashboard, Settings, Bell, CheckCircle2, ArrowRight, Database, ShieldCheck, SlidersHorizontal, MessageSquare, Send  } from 'lucide-react';
+import { useState, useEffect, useMemo } from 'react';
+import { Activity, AlertTriangle, Search, Loader2, BarChart3, Bot, Tv, LayoutDashboard, Settings, Bell, CheckCircle2, ArrowRight, Database, ShieldCheck, SlidersHorizontal, MessageSquare, Send, Sparkles} from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, BarChart, Bar } from 'recharts';
@@ -8,7 +8,9 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000
 
 interface ChartDataPoint {
   scene: string;
-  retention: number;
+  retention?: number;
+  predicted?: number;
+  isPrediction?: boolean;
 }
 
 interface AlertData {
@@ -67,8 +69,11 @@ function App() {
   const [saveSuccess, setSaveSuccess] = useState(false);
 
   const [isDeployingFix, setIsDeployingFix] = useState<boolean>(false);
+  const [deployStep, setDeployStep] = useState<string>('');
   const [interventionReport, setInterventionReport] = useState<string | null>(null);
+  const [experimentOutcome, setExperimentOutcome] = useState<string | null>(null);
 
+  const [showPrediction, setShowPrediction] = useState<boolean>(false);
   // Initial Fetch & SSE Setup
   useEffect(() => {
     // Fetch episodes and config
@@ -109,6 +114,8 @@ function App() {
     setActiveTab('investigate');
     setIsDeployingFix(false);
     setInterventionReport(null);
+    setDeployStep('');
+    setExperimentOutcome(null);
     
     try {
       const response = await fetch(`${API_BASE_URL}/api/investigate`, {
@@ -181,22 +188,66 @@ function App() {
   const handleDeployFix = async () => {
     setIsDeployingFix(true);
     setInterventionReport(null);
+    setDeployStep('initializing');
+    
     try {
+      // Theatrical delay to read the UI
+      await new Promise(r => setTimeout(r, 1500));
+      setDeployStep('collecting');
+      
       const response = await fetch(`${API_BASE_URL}/api/deploy-fix`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ episode_id: selectedEpisode }),
       });
       if (!response.ok) throw new Error("Failed to deploy fix");
+      
+      setDeployStep('validating');
       const data = await response.json();
       setInterventionReport(data.interventionReport);
+      setExperimentOutcome(data.outcome);
     } catch (err) {
       console.error(err);
       setInterventionReport("Failed to run intervention A/B test.");
     } finally {
       setIsDeployingFix(false);
+      setDeployStep('');
     }
   };
+
+  // Dynamically calculate future trajectory if the prediction toggle is on
+  const displayChartData = useMemo(() => {
+    if (!chartData || chartData.length === 0) return [];
+    if (!showPrediction) return chartData;
+
+    const extended = [...chartData];
+    const lastPoint = extended[extended.length - 1];
+    const secondLast = extended[extended.length - 2] || lastPoint;
+    
+    // Safely extract retention values with fallbacks for TypeScript
+    const lastRetention = lastPoint.retention ?? 0;
+    const secondLastRetention = secondLast.retention ?? lastRetention;
+
+    // Calculate the trend (slope)
+    const delta = (lastRetention - secondLastRetention) || 0;
+    
+    // Tie the new line to the last real data point
+    extended[extended.length - 1] = { ...lastPoint, predicted: lastRetention };
+
+    // Forecast the next 3 scenes
+    for (let i = 1; i <= 3; i++) {
+      const nextVal = Math.max(0, lastRetention + (delta * i)); 
+      const lastSceneNum = parseInt(lastPoint.scene.replace('S', ''));
+      const nextSceneStr = `S${String(lastSceneNum + i).padStart(2, '0')}`;
+      
+      extended.push({
+        scene: nextSceneStr,
+        predicted: nextVal,
+        isPrediction: true
+      });
+    }
+    return extended;
+  }, [chartData, showPrediction]);
 
   return (
     <div className="min-h-screen bg-[#0a0a0a] text-gray-100 flex font-sans">
@@ -384,14 +435,27 @@ function App() {
                   
                   {/* MAIN CHART */}
                   <div className="lg:col-span-8 bg-[#141417] border border-gray-800 rounded-xl p-6 shadow-2xl flex flex-col min-w-0">
-                    <h3 className="text-lg font-semibold text-gray-200 mb-2 flex items-center gap-2">
-                      <BarChart3 className="w-5 h-5 text-red-400" />
-                      Audience Retention Curve ({selectedEpisode})
-                    </h3>
-                    <p className="text-sm text-gray-500 mb-6">Average watch duration across all demographic segments per scene.</p>
+                    <div className="flex justify-between items-start mb-2">
+                      <div>
+                        <h3 className="text-lg font-semibold text-gray-200 flex items-center gap-2">
+                          <BarChart3 className="w-5 h-5 text-red-400" />
+                          Audience Retention Curve ({selectedEpisode})
+                        </h3>
+                        <p className="text-sm text-gray-500 mt-1 mb-6">Average watch duration across all demographic segments per scene.</p>
+                      </div>
+                      
+                      {/* PREDICTION TOGGLE BUTTON */}
+                      <button 
+                        onClick={() => setShowPrediction(!showPrediction)}
+                        className={`text-xs px-4 py-2 rounded-lg font-medium border transition-all flex items-center gap-2 shadow-lg ${showPrediction ? 'bg-amber-500/20 border-amber-500/50 text-amber-400 shadow-amber-900/20' : 'bg-[#0f0f11] border-gray-700 text-gray-400 hover:text-gray-200 hover:border-gray-500'}`}
+                      >
+                         <Sparkles className="w-4 h-4"/> {showPrediction ? 'Prediction Active' : 'Forecast Risk'}
+                      </button>
+                    </div>
+
                     <div className="h-[350px] w-full min-w-0">
                       <ResponsiveContainer width="100%" height="100%">
-                        <AreaChart data={chartData} margin={{ top: 10, right: 10, left: -20, bottom: 20 }}>
+                        <AreaChart data={displayChartData} margin={{ top: 10, right: 10, left: -20, bottom: 20 }}>
                           <defs>
                             <linearGradient id="colorRetention" x1="0" y1="0" x2="0" y2="1">
                               <stop offset="5%" stopColor={selectedEpisode === 'E05' ? "#10b981" : "#ef4444"} stopOpacity={0.3}/>
@@ -402,15 +466,22 @@ function App() {
                           <XAxis dataKey="scene" stroke="#9ca3af" fontSize={12} tickLine={false} axisLine={false} tickFormatter={(val) => `Scene ${String(val).replace('S', '')}`} dy={10} />
                           <YAxis stroke="#9ca3af" fontSize={12} tickLine={false} axisLine={false} domain={[0, 360]} tickFormatter={formatDuration} />
                           <Tooltip 
-                            formatter={(value: string | number | readonly (string | number)[] | undefined) => {
+                            formatter={(value: string | number | readonly (string | number)[] | undefined, name: string | number | undefined) => {
                               const val = Array.isArray(value) ? value[0] : value;
-                              return [formatDuration(Number(val) || 0), "Avg Watch Time"];
+                              return [formatDuration(Number(val) || 0), name === 'predicted' ? 'Predicted Watch Time' : 'Avg Watch Time'];
                             }}
                             labelFormatter={(label: unknown) => `Scene ${String(label || '').replace('S', '')}`}
                             contentStyle={{ backgroundColor: '#111827', borderColor: '#374151', borderRadius: '8px' }} 
                             itemStyle={{ color: '#fff' }}
                           />
+                          
+                          {/* REAL DATA LINE */}
                           <Area type="monotone" dataKey="retention" name="Avg Watch Time" stroke={selectedEpisode === 'E05' ? "#10b981" : "#ef4444"} strokeWidth={3} fillOpacity={1} fill="url(#colorRetention)" />
+                          
+                          {/* PREDICTIVE DATA LINE (Dashed Amber) */}
+                          {showPrediction && (
+                            <Area type="monotone" dataKey="predicted" name="Predicted Watch Time" stroke="#f59e0b" strokeWidth={3} strokeDasharray="5 5" fillOpacity={0} />
+                          )}
                         </AreaChart>
                       </ResponsiveContainer>
                     </div>
@@ -470,7 +541,7 @@ function App() {
 
                   {/* The A/B Testing Section */}
                   <div className="bg-[#0f0f11] border-t border-gray-800 p-8">
-                    <div className="w-full"> {/* CHANGED from max-w-3xl to w-full */}
+                    <div className="w-full">
                       <h4 className="text-lg font-bold text-white mb-2 flex items-center gap-2">
                         <Settings className="w-5 h-5 text-indigo-500"/>
                         A/B Testing & Validation
@@ -482,15 +553,30 @@ function App() {
                           onClick={handleDeployFix}
                           className="bg-indigo-600 hover:bg-indigo-700 text-white font-medium px-8 py-3 rounded-lg transition flex items-center gap-2 shadow-lg shadow-indigo-900/20 w-fit"
                         >
-                          <Settings className="w-4 h-4"/> Deploy Fix & Run A/B Test
+                          <Settings className="w-4 h-4"/> Run Intervention Experiment
                         </button>
                       ) : isDeployingFix ? (
-                        <div className="inline-flex bg-indigo-900/30 border border-indigo-500/30 text-indigo-300 font-medium px-8 py-3 rounded-lg items-center gap-3 w-fit">
-                          <Loader2 className="w-4 h-4 animate-spin"/> Injecting Post-Fix Cohort & Analyzing...
+                        <div className="bg-gray-900/50 border border-gray-800 rounded-xl p-6 font-mono text-sm text-gray-300 w-full max-w-2xl">
+                           <div className="flex items-center gap-2 mb-4 text-indigo-400 font-bold uppercase">
+                             <Loader2 className="w-4 h-4 animate-spin"/> 
+                             {deployStep === 'initializing' ? 'Experiment Initialized' : deployStep === 'collecting' ? 'Collecting Telemetry...' : 'Validating Results...'}
+                           </div>
+                           <div className="grid grid-cols-2 gap-4 mb-4">
+                              <div><span className="text-gray-500">Control Cohort:</span> 1,000 viewers</div>
+                              <div><span className="text-gray-500">Post-Fix Cohort:</span> 1,000 viewers</div>
+                           </div>
+                           {deployStep === 'collecting' && (
+                             <div className="w-full bg-gray-800 rounded-full h-2.5 overflow-hidden">
+                               <div className="bg-indigo-500 h-2.5 rounded-full animate-[pulse_1s_ease-in-out_infinite]" style={{ width: '60%' }}></div>
+                             </div>
+                           )}
                         </div>
                       ) : (
-                        <div className="bg-green-950/30 border border-green-900 rounded-xl p-6 shadow-inner w-full">
-                          <h4 className="text-green-400 font-bold mb-4 flex items-center gap-2 text-lg"><CheckCircle2 className="w-5 h-5"/> Intervention Successful</h4>
+                        <div className={`border rounded-xl p-6 shadow-inner w-full ${experimentOutcome === 'SUCCESS' ? 'bg-green-950/30 border-green-900' : experimentOutcome === 'PARTIAL' ? 'bg-yellow-950/30 border-yellow-900' : 'bg-red-950/30 border-red-900'}`}>
+                          <h4 className={`font-bold mb-4 flex items-center gap-2 text-lg ${experimentOutcome === 'SUCCESS' ? 'text-green-400' : experimentOutcome === 'PARTIAL' ? 'text-yellow-400' : 'text-red-400'}`}>
+                            {experimentOutcome === 'SUCCESS' ? <CheckCircle2 className="w-5 h-5"/> : <AlertTriangle className="w-5 h-5"/>} 
+                            {experimentOutcome === 'SUCCESS' ? 'Result: Intervention Validated' : experimentOutcome === 'PARTIAL' ? 'Result: Partial Improvement' : 'Result: Intervention Failed'}
+                          </h4>
                           <div className="prose prose-invert prose-sm text-gray-300 max-w-none overflow-x-auto leading-relaxed">
                              <ReactMarkdown 
                                remarkPlugins={[remarkGfm]}
@@ -501,10 +587,10 @@ function App() {
                                    </div>
                                  ),
                                  th: (props) => (
-                                   <th className="border-b border-green-800/50 pb-3 pr-4 text-green-400 font-semibold text-xs uppercase tracking-wider" {...{ ...props, node: undefined }} />
+                                   <th className={`border-b pb-3 pr-4 font-semibold text-xs uppercase tracking-wider ${experimentOutcome === 'SUCCESS' ? 'border-green-800/50 text-green-400' : experimentOutcome === 'PARTIAL' ? 'border-yellow-800/50 text-yellow-400' : 'border-red-800/50 text-red-400'}`} {...{ ...props, node: undefined }} />
                                  ),
                                  td: (props) => (
-                                   <td className="py-3 pr-4 border-b border-green-900/20 text-gray-300 text-sm font-mono" {...{ ...props, node: undefined }} />
+                                   <td className={`py-3 pr-4 border-b text-sm font-mono ${experimentOutcome === 'SUCCESS' ? 'border-green-900/20 text-green-100' : experimentOutcome === 'PARTIAL' ? 'border-yellow-900/20 text-yellow-100' : 'border-red-900/20 text-red-100'}`} {...{ ...props, node: undefined }} />
                                  ),
                                }}
                              >

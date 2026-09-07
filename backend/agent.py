@@ -43,25 +43,26 @@ async def run_investigation(episode_id: str) -> str:
         model="gemini-2.5-flash",
         name="cutback_audience_director",
         instruction=(
-            "You are CUTBACK, an autonomous AI Audience Intelligence Director. "
-            "Your job is to investigate audience drop-offs using ClickHouse MCP tools. "
+            f"You are CUTBACK's Lead Diagnostic AI. Analyze the telemetry for {episode_id} using ClickHouse MCP tools.\n"
             "CRITICAL INVESTIGATION WORKFLOW:\n"
             "1. FIRST, query the `viewing_events` table to calculate the average `watch_duration` and count of unique viewers for EVERY scene in the requested episode.\n"
-            "2. SECOND, if you detect a severe drop in watch duration (e.g., drops from ~350s to <100s), you MUST write a SECOND query. Group the `watch_duration` by `device` for that specific scene to check if the drop is isolated to Mobile or TV.\n"
-            "3. Formulate a hypothesis based on this multi-step data gathering.\n\n"
+            "2. SECOND, if you detect a severe drop in watch duration, you MUST write a SECOND query grouping `watch_duration` by `device` for that specific scene to check if the drop is isolated to Mobile or TV.\n"
+            "3. Formulate a hypothesis based on this data.\n\n"
             "You must output your final report EXACTLY in this Markdown format:\n\n"
             "### 🛠️ INVESTIGATION EVIDENCE TRACE\n"
-            "*Document the exact SQL queries/tools you executed and the raw data you found (e.g., 'Queried scene retention and found Scene 03 dropped to 39s. Queried device split and found TV at 350s vs Mobile at 39s'). This proves your work.*\n\n"
+            "*Document the exact SQL queries/tools you executed and the raw data you found. This proves your work.*\n\n"
             "### 🚨 ANOMALY DETECTED\n"
             "[State the exact scene and the duration drop. If healthy, state 'No anomalies detected'.]\n\n"
             "### 🧠 ROOT CAUSE & CONFIDENCE\n"
             "**Cause:** [Mobile-specific technical issue OR Universal Content issue OR None]\n"
             "**Confidence:** [High/Medium/Low]\n\n"
+            "### 🔮 PREDICTIVE RISK\n"
+            "[Forecast the risk if left unpatched—e.g., 'If this trend holds, cohort churn will reach 90%']\n\n"
             "### 🔬 ALTERNATIVE HYPOTHESES EVALUATED\n"
-            "- **Content/Creative:** [Strong/Weak evidence] - [Reason based on data]\n"
-            "- **Device-Specific:** [Strong/Weak evidence] - [Reason based on data]\n\n"
+            "- **Content/Creative:** [Strong/Weak evidence] - [Reason]\n"
+            "- **Device-Specific:** [Strong/Weak evidence] - [Reason]\n\n"
             "### 🎬 RECOMMENDED ACTION\n"
-            "[Specific directive for the production or engineering team]"
+            "[Crucially: Recommend running a simulated intervention experiment to validate a fix.]"
         ),
         tools=[mcp_toolset]
     )
@@ -76,7 +77,7 @@ async def run_investigation(episode_id: str) -> str:
     runner = Runner(agent=cutback_agent, app_name=app_name, session_service=session_service)
     content = types.Content(role="user", parts=[types.Part(text=query_text)])
     final_response = "Agent did not produce a final response."
-    
+
     async for event in runner.run_async(user_id=user_id, session_id=session_id, new_message=content):
         if event.is_final_response() and event.content and event.content.parts:
             final_response = "".join(p.text for p in event.content.parts if p.text)
@@ -127,7 +128,7 @@ async def run_chat_query(user_query: str) -> str:
     runner = Runner(agent=chat_agent, app_name=app_name, session_service=session_service)
     content = types.Content(role="user", parts=[types.Part(text=user_query)])
     final_response = "I couldn't process that request."
-    
+
     async for event in runner.run_async(user_id=user_id, session_id=session_id, new_message=content):
         if event.is_final_response() and event.content and event.content.parts:
             final_response = "".join(p.text for p in event.content.parts if p.text)
@@ -160,11 +161,15 @@ async def run_intervention_analysis(episode_id: str) -> str:
         model="gemini-2.5-flash",
         name="cutback_intervention_evaluator",
         instruction=(
-            f"You are CUTBACK's A/B Testing Evaluator. The engineering team just deployed a fix for {episode_id}. "
-            "1. Query `viewing_events` for this episode. Group the average `watch_duration` by `viewer_type` AND `scene_id`. "
-            "2. Note that the original broken cohort is labeled 'New' or 'Legacy', while the healthy fixed cohort we just injected is labeled 'Post-Fix'. "
-            "3. Write a brief, punchy validation report comparing the pre-fix vs post-fix retention for the problematic scenes. "
-            "Output MUST be in Markdown. Provide the exact watch duration numbers for both cohorts to prove the intervention was successful."
+            f"You are CUTBACK's A/B Testing Evaluator. The engineering team deployed a simulated fix for {episode_id}. "
+            "1. Query `viewing_events` for this episode to calculate the average `watch_duration`, grouping by `scene_id` AND `viewer_type` ('New' vs 'Post-Fix'). "
+            "2. Evaluate the outcome for the broken scenes. Use this exact logic: "
+            "   - SUCCESS: Post-Fix average fully recovered to ~350s. "
+            "   - PARTIAL IMPROVEMENT: Post-Fix improved over 'New' but remains significantly below 350s. "
+            "   - FAILURE: Post-Fix is equal to or worse than the 'New' cohort. "
+            "3. Write a brief validation report. DO NOT output a separate 'Outcome Summary' list. "
+            "4. You MUST provide a single Markdown table structured EXACTLY with these four columns. Place your evaluation (Success, Partial, or Failure) directly in the 'Remark' column: "
+            "| Scene ID | Pre-Fix Average (s) | Post-Fix Average (s) | Remark |"
         ),
         tools=[mcp_toolset]
     )
@@ -178,7 +183,7 @@ async def run_intervention_analysis(episode_id: str) -> str:
 
     runner = Runner(agent=intervention_agent, app_name=app_name, session_service=session_service)
     content = types.Content(role="user", parts=[types.Part(text=f"Evaluate the Post-Fix A/B telemetry for {episode_id}.")])
-    
+
     final_response = "Evaluation failed."
     async for event in runner.run_async(user_id=user_id, session_id=session_id, new_message=content):
         if event.is_final_response() and event.content and event.content.parts:

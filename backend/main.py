@@ -227,20 +227,36 @@ async def deploy_fix(request: DeployFixRequest):
             secure=True
         )
 
-        # 1. Simulate the studio deploying a fix and 1,000 new viewers watching it
+        # AUTO-CLEANUP: Synchronously delete previous A/B tests for this episode so averages don't mix!
+        client.command(
+            f"ALTER TABLE viewing_events DELETE WHERE viewer_type = 'Post-Fix' AND episode_id = '{request.episode_id}'",
+            settings={'mutations_sync': 1}
+        )
+
+        # 1. Determine the variable outcome of the experiment (60% Success, 20% Partial, 20% Failure)
+        outcome_type = random.choices(["SUCCESS", "PARTIAL", "FAILURE"], weights=[0.6, 0.2, 0.2])[0]
+
         events = []
-        for i in range(1, 11):
+        # Inject the treatment cohort for the problematic scenes (S07 to S10)
+        for i in range(7, 11):
             scene_id = f"{request.episode_id}_S{i:02d}"
             for _ in range(100):
+                if outcome_type == "SUCCESS":
+                    duration = random.randint(340, 360)  # Fully recovered
+                elif outcome_type == "PARTIAL":
+                    duration = random.randint(45, 65)    # Slight bump from ~38s
+                else: # FAILURE
+                    duration = random.randint(25, 38)    # No improvement or worse
+                
                 events.append([
                     uuid.uuid4(), 
                     f"POSTFIX_{uuid.uuid4().hex[:8]}", 
                     request.episode_id, 
                     scene_id, 
                     datetime.now(), 
-                    random.randint(340, 360), # Healthy watch durations!
+                    duration, 
                     random.choice(['Mobile', 'TV']), 
-                    'Post-Fix' # Crucial tag for the A/B test
+                    'Post-Fix'
                 ])
         
         client.insert('viewing_events', events, column_names=['event_id', 'viewer_id', 'episode_id', 'scene_id', 'timestamp', 'watch_duration', 'device', 'viewer_type'])
@@ -248,6 +264,6 @@ async def deploy_fix(request: DeployFixRequest):
         # 2. Run the Evaluation Agent
         intervention_report = await run_intervention_analysis(request.episode_id)
 
-        return {"status": "success", "interventionReport": intervention_report}
+        return {"status": "success", "interventionReport": intervention_report, "outcome": outcome_type}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
