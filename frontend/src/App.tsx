@@ -1,8 +1,8 @@
 import { useState, useEffect } from 'react';
-import { Activity, AlertTriangle, Search, Loader2, BarChart3, Bot, Tv, LayoutDashboard, Settings, Bell, CheckCircle2, ArrowRight, Database, ShieldCheck, SlidersHorizontal } from 'lucide-react';
+import { Activity, AlertTriangle, Search, Loader2, BarChart3, Bot, Tv, LayoutDashboard, Settings, Bell, CheckCircle2, ArrowRight, Database, ShieldCheck, SlidersHorizontal, MessageSquare, Send  } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
+import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, BarChart, Bar } from 'recharts';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000';
 
@@ -25,53 +25,90 @@ interface OverviewData {
   criticalAnomalies: number;
   highAnomalies: number;
   healthyContent: number;
+  healthyEpisodes: string[];
   alerts: AlertData[];
 }
 
+interface ConfigData {
+  dataSource: string;
+  host: string;
+  status: string;
+  thresholds: {
+    retentionDropSensitivity: number;
+    minimumCohortSize: number;
+  }
+}
+
+// Helper to make seconds human-readable (e.g., 349s -> 5m 49s)
+const formatDuration = (seconds: number) => {
+  const m = Math.floor(seconds / 60);
+  const s = Math.floor(seconds % 60);
+  return m > 0 ? `${m}m ${s}s` : `${s}s`;
+};
+
 function App() {
-  const [activeTab, setActiveTab] = useState<'control-room' | 'investigate' | 'alerts' | 'config'>('control-room');
+  const [activeTab, setActiveTab] = useState<'control-room' | 'investigate' | 'alerts' | 'config' | 'chat'>('control-room');
   const [availableEpisodes, setAvailableEpisodes] = useState<string[]>([]);
   const [overview, setOverview] = useState<OverviewData | null>(null);
+  const [config, setConfig] = useState<ConfigData | null>(null);
   
   const [selectedEpisode, setSelectedEpisode] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(false);
   const [report, setReport] = useState<string | null>(null);
   const [chartData, setChartData] = useState<ChartDataPoint[] | null>(null);
+  const [deviceData, setDeviceData] = useState<{device: string, duration: number}[] | null>(null);
+  const [worstScene, setWorstScene] = useState<string>('');
+  const [chatInput, setChatInput] = useState('');
+  const [chatHistory, setChatHistory] = useState<{role: string, content: string}[]>([]);
+  const [isChatting, setIsChatting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [editingConfig, setEditingConfig] = useState({ sensitivity: 35, cohort: 50 });
+  const [isSavingConfig, setIsSavingConfig] = useState(false);
+  const [saveSuccess, setSaveSuccess] = useState(false);
 
-  // Fetch episodes and system overview on mount
+  const [isDeployingFix, setIsDeployingFix] = useState<boolean>(false);
+  const [interventionReport, setInterventionReport] = useState<string | null>(null);
+
+  // Initial Fetch & SSE Setup
   useEffect(() => {
-    const fetchData = async () => {
-      try {
-        const [episodesRes, overviewRes] = await Promise.all([
-          fetch(`${API_BASE_URL}/api/episodes`),
-          fetch(`${API_BASE_URL}/api/overview`)
-        ]);
+    // Fetch episodes and config
+    Promise.all([
+      fetch(`${API_BASE_URL}/api/episodes`),
+      fetch(`${API_BASE_URL}/api/config`)
+    ])
+    .then(async ([epRes, confRes]) => {
+      const epData = await epRes.json();
+      const confData = await confRes.json();
+      setAvailableEpisodes(epData.episodes);
+      setConfig(confData);
+      setEditingConfig({
+        sensitivity: confData.thresholds.retentionDropSensitivity,
+        cohort: confData.thresholds.minimumCohortSize
+      }); 
+      setSelectedEpisode(prev => (!prev && epData.episodes.length > 0) ? epData.episodes[epData.episodes.length - 1] : prev);
+    })
+    .catch(err => console.error("Failed initial fetch", err));
 
-        if (!episodesRes.ok || !overviewRes.ok) throw new Error("Failed to fetch core data.");
-
-        const epData = await episodesRes.json();
-        const ovData = await overviewRes.json();
-
-        setAvailableEpisodes(epData.episodes);
-        setOverview(ovData);
-        
-        // Robust episode selection
-        if (epData.episodes.length > 0) {
-          setSelectedEpisode(epData.episodes[epData.episodes.length - 1]);
-        }
-      } catch (err) {
-        console.error("Failed to load initial data", err);
-      }
+    // SSE Connection
+    const eventSource = new EventSource(`${API_BASE_URL}/api/overview/stream`);
+    eventSource.onmessage = (event) => {
+      const liveData = JSON.parse(event.data);
+      setOverview(liveData);
     };
-    fetchData();
+    eventSource.onerror = (error) => {
+      console.error("SSE Connection Error", error);
+      eventSource.close();
+    };
+    return () => eventSource.close();
   }, []);
-
 
   const runInvestigation = async (episodeToRun: string = selectedEpisode) => {
     setLoading(true); setError(null); setReport(null); setChartData(null);
+    setDeviceData(null); setWorstScene('');
     setSelectedEpisode(episodeToRun);
     setActiveTab('investigate');
+    setIsDeployingFix(false);
+    setInterventionReport(null);
     
     try {
       const response = await fetch(`${API_BASE_URL}/api/investigate`, {
@@ -81,7 +118,10 @@ function App() {
       });
       if (!response.ok) throw new Error(`Investigation failed: ${response.statusText}`);
       const data = await response.json();
-      setReport(data.report); setChartData(data.chartData);
+      setReport(data.report); 
+      setChartData(data.chartData);
+      setDeviceData(data.deviceData);
+      setWorstScene(data.worstScene);
     } catch (err) {
       if (err instanceof Error) setError(err.message);
       else setError("An unexpected error occurred.");
@@ -90,7 +130,73 @@ function App() {
     }
   };
 
+  const handleChatSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!chatInput.trim()) return;
+    const userMessage = chatInput;
+    setChatHistory(prev => [...prev, { role: 'user', content: userMessage }]);
+    setChatInput('');
+    setIsChatting(true);
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: userMessage }),
+      });
+      const data = await response.json();
+      setChatHistory(prev => [...prev, { role: 'ai', content: data.reply }]);
+    } catch (err) {
+      console.error("Chat query failed:", err);
+      setChatHistory(prev => [...prev, { role: 'ai', content: "Error connecting to CUTBACK agent." }]);
+    } finally {
+      setIsChatting(false);
+    }
+  };
+
   const alertCount = overview?.alerts.length || 0;
+
+  const handleSaveConfig = async () => {
+    setIsSavingConfig(true);
+    setSaveSuccess(false);
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ 
+          retentionDropSensitivity: editingConfig.sensitivity,
+          minimumCohortSize: editingConfig.cohort
+        }),
+      });
+      if (response.ok) {
+        setSaveSuccess(true);
+        setTimeout(() => setSaveSuccess(false), 3000); // Hide success message after 3s
+      }
+    } catch (err) {
+      console.error("Failed to save config", err);
+    } finally {
+      setIsSavingConfig(false);
+    }
+  };
+
+  const handleDeployFix = async () => {
+    setIsDeployingFix(true);
+    setInterventionReport(null);
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/deploy-fix`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ episode_id: selectedEpisode }),
+      });
+      if (!response.ok) throw new Error("Failed to deploy fix");
+      const data = await response.json();
+      setInterventionReport(data.interventionReport);
+    } catch (err) {
+      console.error(err);
+      setInterventionReport("Failed to run intervention A/B test.");
+    } finally {
+      setIsDeployingFix(false);
+    }
+  };
 
   return (
     <div className="min-h-screen bg-[#0a0a0a] text-gray-100 flex font-sans">
@@ -114,6 +220,9 @@ function App() {
           </button>
           <button onClick={() => setActiveTab('config')} className={`flex items-center gap-3 p-3 rounded-md transition-colors w-full text-left ${activeTab === 'config' ? 'bg-gray-800 text-white' : 'text-gray-400 hover:text-white hover:bg-gray-800/50'}`}>
             <Settings className="w-5 h-5"/> Configuration
+          </button>
+          <button onClick={() => setActiveTab('chat')} className={`flex items-center gap-3 p-3 rounded-md transition-colors w-full text-left ${activeTab === 'chat' ? 'bg-gray-800 text-white' : 'text-gray-400 hover:text-white hover:bg-gray-800/50'}`}>
+            <MessageSquare className="w-5 h-5"/> Ask CUTBACK
           </button>
         </nav>
       </aside>
@@ -140,8 +249,8 @@ function App() {
               </div>
               <div className="bg-[#141417] border border-red-900/30 p-5 rounded-xl flex items-center justify-between">
                 <div>
-                  <p className="text-sm text-red-400 mb-1">Critical Anomalies</p>
-                  <p className="text-3xl font-bold text-red-500">{overview ? overview.criticalAnomalies : 0}</p>
+                  <p className="text-sm text-red-400 mb-1">Total Anomalies</p>
+                  <p className="text-3xl font-bold text-red-500">{overview ? overview.criticalAnomalies + overview.highAnomalies : 0}</p>
                 </div>
                 <AlertTriangle className="w-8 h-8 text-red-500 opacity-50" />
               </div>
@@ -154,36 +263,59 @@ function App() {
               </div>
             </div>
 
-            <div>
-              <h3 className="text-xl font-semibold mb-4 border-b border-gray-800 pb-2">Active Intelligence Alerts</h3>
-              <div className="space-y-4">
-                {!overview ? (
-                   <p className="text-gray-500 flex items-center gap-2"><Loader2 className="w-4 h-4 animate-spin"/> Scanning catalog...</p>
-                ) : overview.alerts.length === 0 ? (
-                   <p className="text-green-500 flex items-center gap-2"><CheckCircle2 className="w-4 h-4"/> Catalog is healthy. No anomalies detected.</p>
-                ) : (
-                  overview.alerts.map((alert, idx) => (
-                    <div key={idx} className={`bg-[#141417] border ${alert.severity === 'CRITICAL' ? 'border-red-900/50 shadow-red-900/5' : 'border-orange-900/50 shadow-orange-900/5'} p-5 rounded-xl flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-lg`}>
-                      <div className="flex items-start gap-4">
-                        <div className={`p-3 rounded-lg ${alert.severity === 'CRITICAL' ? 'bg-red-500/10' : 'bg-orange-500/10'}`}>
-                          {alert.severity === 'CRITICAL' ? <Activity className="w-6 h-6 text-red-500"/> : <Tv className="w-6 h-6 text-orange-500"/>}
-                        </div>
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+              {/* ALERTS COLUMN */}
+              <div>
+                <h3 className="text-xl font-semibold mb-4 border-b border-gray-800 pb-2 flex items-center gap-2"><AlertTriangle className="w-5 h-5 text-red-500"/> Active Alerts</h3>
+                <div className="space-y-4">
+                  {!overview ? (
+                     <div className="flex flex-col items-center gap-2 py-4">
+                       <p className="text-gray-500 flex items-center gap-2"><Loader2 className="w-4 h-4 animate-spin"/> Scanning catalog...</p>
+                       <p className="text-xs text-gray-600 font-mono">Establishing secure connection to ClickHouse Cloud...</p>
+                     </div>
+                  ) : overview.alerts.length === 0 ? (
+                     <p className="text-green-500 flex items-center gap-2"><CheckCircle2 className="w-4 h-4"/> Catalog is healthy. No anomalies detected.</p>
+                  ) : (
+                    overview.alerts.map((alert, idx) => (
+                      <div key={idx} className="bg-[#141417] border border-red-900/50 p-4 rounded-xl flex flex-col justify-between gap-4 shadow-lg">
                         <div>
-                          <div className="flex items-center gap-2">
-                            <span className={`text-white text-xs font-bold px-2 py-0.5 rounded ${alert.severity === 'CRITICAL' ? 'bg-red-600' : 'bg-orange-600'}`}>
-                              {alert.severity}
-                            </span>
-                            <h4 className="text-lg font-bold">Episode {alert.episode.replace('E', '')} • Scene {alert.scene.split('_')[1]}</h4>
+                          <div className="flex items-center gap-2 mb-1">
+                            <span className="text-white text-xs font-bold px-2 py-0.5 rounded bg-red-600">{alert.severity}</span>
+                            <h4 className="text-md font-bold">Episode {alert.episode.replace('E', '')} • Scene {alert.scene.split('_')[1]}</h4>
                           </div>
-                          <p className="text-gray-400 text-sm mt-1">{alert.message}</p>
+                          <p className="text-gray-400 text-sm">{alert.message}</p>
                         </div>
+                        <button onClick={() => runInvestigation(alert.episode)} className="w-full flex justify-center items-center gap-2 bg-gray-800 hover:bg-gray-700 px-4 py-2 rounded-lg text-sm font-medium transition">
+                          Auto-Investigate <ArrowRight className="w-4 h-4" />
+                        </button>
                       </div>
-                      <button onClick={() => runInvestigation(alert.episode)} className="flex items-center gap-2 bg-gray-800 hover:bg-gray-700 px-4 py-2 rounded-lg text-sm font-medium transition whitespace-nowrap">
-                        Auto-Investigate <ArrowRight className="w-4 h-4" />
-                      </button>
-                    </div>
-                  ))
-                )}
+                    ))
+                  )}
+                </div>
+              </div>
+
+              {/* HEALTHY CONTENT COLUMN */}
+              <div>
+                <h3 className="text-xl font-semibold mb-4 border-b border-gray-800 pb-2 flex items-center gap-2"><CheckCircle2 className="w-5 h-5 text-green-500"/> Verified Healthy Content</h3>
+                <div className="space-y-4">
+                  {!overview ? (
+                    <p className="text-gray-500 flex items-center gap-2"><Loader2 className="w-4 h-4 animate-spin"/> Evaluating baseline...</p>
+                  ) : overview.healthyEpisodes.length === 0 ? (
+                    <p className="text-gray-500">No episodes are currently passing all healthy baseline thresholds.</p>
+                  ) : (
+                    overview.healthyEpisodes.map((ep, idx) => (
+                      <div key={idx} className="bg-[#141417] border border-green-900/30 p-4 rounded-xl flex items-center justify-between gap-4 shadow-lg">
+                        <div>
+                          <h4 className="text-md font-bold text-gray-200">Episode {ep.replace('E', '')}</h4>
+                          <p className="text-green-400 text-sm">Consistent scene retention</p>
+                        </div>
+                        <button onClick={() => runInvestigation(ep)} className="flex items-center gap-2 bg-gray-800 hover:bg-gray-700 px-4 py-2 rounded-lg text-sm font-medium transition whitespace-nowrap">
+                          View Diagnostics
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
               </div>
             </div>
           </div>
@@ -245,16 +377,21 @@ function App() {
             )}
 
             {!loading && report && chartData && (
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
-                <div className="lg:col-span-7">
-                  <div className="bg-[#141417] border border-gray-800 rounded-xl p-6 shadow-2xl">
-                    <h3 className="text-lg font-semibold text-gray-200 mb-6 flex items-center gap-2">
+              <div className="flex flex-col gap-8 animate-in fade-in duration-700">
+                
+                {/* ROW 1: VISUAL DIAGNOSTICS (2/3 & 1/3 Split) */}
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+                  
+                  {/* MAIN CHART */}
+                  <div className="lg:col-span-8 bg-[#141417] border border-gray-800 rounded-xl p-6 shadow-2xl flex flex-col min-w-0">
+                    <h3 className="text-lg font-semibold text-gray-200 mb-2 flex items-center gap-2">
                       <BarChart3 className="w-5 h-5 text-red-400" />
-                      Scene Retention Analysis ({selectedEpisode})
+                      Audience Retention Curve ({selectedEpisode})
                     </h3>
-                    <div className="h-[400px] w-full">
+                    <p className="text-sm text-gray-500 mb-6">Average watch duration across all demographic segments per scene.</p>
+                    <div className="h-[350px] w-full min-w-0">
                       <ResponsiveContainer width="100%" height="100%">
-                        <AreaChart data={chartData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
+                        <AreaChart data={chartData} margin={{ top: 10, right: 10, left: -20, bottom: 20 }}>
                           <defs>
                             <linearGradient id="colorRetention" x1="0" y1="0" x2="0" y2="1">
                               <stop offset="5%" stopColor={selectedEpisode === 'E05' ? "#10b981" : "#ef4444"} stopOpacity={0.3}/>
@@ -262,28 +399,123 @@ function App() {
                             </linearGradient>
                           </defs>
                           <CartesianGrid strokeDasharray="3 3" stroke="#374151" vertical={false} />
-                          <XAxis dataKey="scene" stroke="#9ca3af" fontSize={12} tickLine={false} axisLine={false} />
-                          <YAxis stroke="#9ca3af" fontSize={12} tickLine={false} axisLine={false} domain={[0, 360]} />
-                          <Tooltip contentStyle={{ backgroundColor: '#111827', borderColor: '#374151', borderRadius: '8px' }} itemStyle={{ color: '#fff' }}/>
-                          <Area type="monotone" dataKey="retention" name="Avg Watch Time (sec)" stroke={selectedEpisode === 'E05' ? "#10b981" : "#ef4444"} strokeWidth={3} fillOpacity={1} fill="url(#colorRetention)" />
+                          <XAxis dataKey="scene" stroke="#9ca3af" fontSize={12} tickLine={false} axisLine={false} tickFormatter={(val) => `Scene ${String(val).replace('S', '')}`} dy={10} />
+                          <YAxis stroke="#9ca3af" fontSize={12} tickLine={false} axisLine={false} domain={[0, 360]} tickFormatter={formatDuration} />
+                          <Tooltip 
+                            formatter={(value: string | number | readonly (string | number)[] | undefined) => {
+                              const val = Array.isArray(value) ? value[0] : value;
+                              return [formatDuration(Number(val) || 0), "Avg Watch Time"];
+                            }}
+                            labelFormatter={(label: unknown) => `Scene ${String(label || '').replace('S', '')}`}
+                            contentStyle={{ backgroundColor: '#111827', borderColor: '#374151', borderRadius: '8px' }} 
+                            itemStyle={{ color: '#fff' }}
+                          />
+                          <Area type="monotone" dataKey="retention" name="Avg Watch Time" stroke={selectedEpisode === 'E05' ? "#10b981" : "#ef4444"} strokeWidth={3} fillOpacity={1} fill="url(#colorRetention)" />
                         </AreaChart>
                       </ResponsiveContainer>
                     </div>
                   </div>
+
+                  {/* MINI CHART */}
+                  {deviceData && deviceData.length > 0 && (
+                    <div className="lg:col-span-4 bg-[#141417] border border-gray-800 rounded-xl p-6 shadow-2xl flex flex-col min-w-0">
+                       <h3 className="text-lg font-semibold text-gray-200 mb-2 flex items-center gap-2">
+                          <Tv className="w-5 h-5 text-indigo-400" />
+                          Device Diagnostic
+                       </h3>
+                       <p className="text-sm text-gray-500 mb-6">Worst Scene (Scene {worstScene.replace('S', '')}) isolation.</p>
+                       <div className="flex-1 w-full min-w-0 flex items-center justify-center min-h-[250px]">
+                         <ResponsiveContainer width="100%" height="100%">
+                           <BarChart 
+                              data={deviceData.map((d: { device: string; duration: number }) => ({...d, fill: d.device === 'TV' ? '#6366f1' : '#ec4899'}))} 
+                              margin={{ top: 10, right: 10, left: -20, bottom: 0 }}
+                           >
+                             <CartesianGrid strokeDasharray="3 3" stroke="#374151" vertical={false} />
+                             <XAxis dataKey="device" type="category" stroke="#9ca3af" tick={{ fill: '#e5e7eb', fontSize: 12 }} tickLine={false} axisLine={false} dy={10} />
+                             <YAxis type="number" stroke="#9ca3af" fontSize={12} tickLine={false} axisLine={false} domain={[0, 360]} tickFormatter={formatDuration} />
+                             <Tooltip 
+                                cursor={{fill: '#1f2937'}}
+                                formatter={(value: string | number | readonly (string | number)[] | undefined) => {
+                                  const val = Array.isArray(value) ? value[0] : value;
+                                  return [formatDuration(Number(val) || 0), "Avg Watch Time"];
+                                }}
+                                contentStyle={{ backgroundColor: '#111827', borderColor: '#374151', borderRadius: '8px' }}
+                                itemStyle={{ color: '#e5e7eb' }}
+                                labelStyle={{ color: '#ffffff', fontWeight: 'bold' }}
+                             />
+                             <Bar dataKey="duration" radius={[4, 4, 0, 0]} barSize={40} />
+                           </BarChart>
+                         </ResponsiveContainer>
+                       </div>
+                    </div>
+                  )}
                 </div>
 
-                <div className="lg:col-span-5">
-                  <div className="bg-[#141417] border border-gray-800 rounded-xl p-6 shadow-2xl h-full flex flex-col">
-                    <h3 className="text-lg font-semibold text-white border-b border-gray-800 pb-4 mb-4 flex items-center gap-2">
-                      <Bot className="w-5 h-5 text-red-500" />
+                {/* ROW 2: INTELLIGENCE LOG & INTERVENTION LOOP */}
+                <div className="bg-[#141417] border border-gray-800 rounded-xl shadow-2xl flex flex-col min-w-0 overflow-hidden">
+                  
+                  {/* The AI Report */}
+                  <div className="p-8">
+                    <h3 className="text-2xl font-bold text-white mb-6 flex items-center gap-3">
+                      <Bot className="w-7 h-7 text-red-500" />
                       Director's Intelligence Log
                     </h3>
-                    <div className="prose prose-invert prose-red max-w-none text-sm text-gray-300 leading-relaxed overflow-y-auto">
+                    {/* Increased line-height and max-width for better reading layout */}
+                    <div className="prose prose-invert prose-red max-w-4xl text-base text-gray-300 leading-loose prose-p:mb-6 prose-headings:mt-8 prose-strong:text-white">
                       <ReactMarkdown remarkPlugins={[remarkGfm]}>
                         {report}
                       </ReactMarkdown>
                     </div>
                   </div>
+
+                  {/* The A/B Testing Section */}
+                  <div className="bg-[#0f0f11] border-t border-gray-800 p-8">
+                    <div className="w-full"> {/* CHANGED from max-w-3xl to w-full */}
+                      <h4 className="text-lg font-bold text-white mb-2 flex items-center gap-2">
+                        <Settings className="w-5 h-5 text-indigo-500"/>
+                        A/B Testing & Validation
+                      </h4>
+                      <p className="text-sm text-gray-400 mb-6">Deploy a simulated engineering fix and autonomously evaluate pre-patch vs. post-patch cohort retention.</p>
+                      
+                      {!isDeployingFix && !interventionReport ? (
+                        <button 
+                          onClick={handleDeployFix}
+                          className="bg-indigo-600 hover:bg-indigo-700 text-white font-medium px-8 py-3 rounded-lg transition flex items-center gap-2 shadow-lg shadow-indigo-900/20 w-fit"
+                        >
+                          <Settings className="w-4 h-4"/> Deploy Fix & Run A/B Test
+                        </button>
+                      ) : isDeployingFix ? (
+                        <div className="inline-flex bg-indigo-900/30 border border-indigo-500/30 text-indigo-300 font-medium px-8 py-3 rounded-lg items-center gap-3 w-fit">
+                          <Loader2 className="w-4 h-4 animate-spin"/> Injecting Post-Fix Cohort & Analyzing...
+                        </div>
+                      ) : (
+                        <div className="bg-green-950/30 border border-green-900 rounded-xl p-6 shadow-inner w-full">
+                          <h4 className="text-green-400 font-bold mb-4 flex items-center gap-2 text-lg"><CheckCircle2 className="w-5 h-5"/> Intervention Successful</h4>
+                          <div className="prose prose-invert prose-sm text-gray-300 max-w-none overflow-x-auto leading-relaxed">
+                             <ReactMarkdown 
+                               remarkPlugins={[remarkGfm]}
+                               components={{
+                                 table: (props) => (
+                                   <div className="mt-4 overflow-x-auto">
+                                     <table className="w-full text-left border-collapse" {...{ ...props, node: undefined }} />
+                                   </div>
+                                 ),
+                                 th: (props) => (
+                                   <th className="border-b border-green-800/50 pb-3 pr-4 text-green-400 font-semibold text-xs uppercase tracking-wider" {...{ ...props, node: undefined }} />
+                                 ),
+                                 td: (props) => (
+                                   <td className="py-3 pr-4 border-b border-green-900/20 text-gray-300 text-sm font-mono" {...{ ...props, node: undefined }} />
+                                 ),
+                               }}
+                             >
+                                {interventionReport || ''}
+                             </ReactMarkdown>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  
                 </div>
               </div>
             )}
@@ -316,7 +548,7 @@ function App() {
                           <span className={`text-white text-xs font-bold px-2 py-0.5 rounded ${alert.severity === 'CRITICAL' ? 'bg-red-600' : 'bg-orange-600'}`}>
                             {alert.severity}
                           </span>
-                          <h4 className="text-lg font-bold">Episode {alert.episode.replace('E', '')} • Scene {alert.scene.split('_')[1]}</h4>
+                          <h4 className="text-lg font-bold">Episode {alert.episode?.replace('E', '') || alert.episode} • Scene {alert.scene?.includes('_') ? alert.scene.split('_')[1] : alert.scene}</h4>
                         </div>
                         <p className="text-gray-400 text-sm mt-1">{alert.message}</p>
                       </div>
@@ -344,28 +576,116 @@ function App() {
                 <h3 className="text-lg font-semibold flex items-center gap-2"><Database className="w-5 h-5 text-blue-400"/> Data Source Connection</h3>
                 <div className="flex items-center justify-between p-4 bg-gray-900/50 rounded-lg border border-gray-800">
                   <div>
-                    <p className="font-medium text-white">ClickHouse Cloud Analytics</p>
-                    <p className="text-sm text-gray-500">Host: Connected via MCP Toolset</p>
+                    <p className="font-medium text-white">{config ? config.dataSource : <Loader2 className="w-4 h-4 animate-spin"/>}</p>
+                    <p className="text-sm text-gray-500">Host: {config ? config.host : 'Loading...'}</p>
                   </div>
                   <span className="flex items-center gap-1 text-green-500 bg-green-500/10 px-3 py-1 rounded-full text-sm font-medium">
-                    <ShieldCheck className="w-4 h-4"/> Live
+                    <ShieldCheck className="w-4 h-4"/> {config ? config.status : 'Connecting...'}
                   </span>
                 </div>
               </div>
 
               <div className="bg-[#141417] border border-gray-800 p-6 rounded-xl space-y-4">
-                <h3 className="text-lg font-semibold flex items-center gap-2"><SlidersHorizontal className="w-5 h-5 text-purple-400"/> Agent Anomaly Thresholds</h3>
+                <div className="flex items-center justify-between">
+                  <h3 className="text-lg font-semibold flex items-center gap-2"><SlidersHorizontal className="w-5 h-5 text-purple-400"/> Agent Anomaly Thresholds</h3>
+                  {saveSuccess && <span className="text-sm text-green-500 flex items-center gap-1"><CheckCircle2 className="w-4 h-4"/> Saved successfully</span>}
+                </div>
+                
                 <div className="space-y-4">
                   <div className="p-4 bg-gray-900/50 rounded-lg border border-gray-800 flex justify-between items-center">
-                    <div>
-                      <p className="font-medium text-white">Retention Drop Sensitivity</p>
-                      <p className="text-sm text-gray-500">Triggers an alert if scene retention drops by this percentage sequentially.</p>
+                    <div className="w-2/3">
+                      <p className="font-medium text-white">Retention Drop Sensitivity (%)</p>
+                      <p className="text-sm text-gray-500 mt-1">Triggers an alert if scene retention drops by this percentage sequentially.</p>
                     </div>
-                    <span className="font-mono text-lg font-bold text-gray-300">35%</span>
+                    <input 
+                      type="number" 
+                      value={editingConfig.sensitivity}
+                      onChange={(e) => setEditingConfig({...editingConfig, sensitivity: parseInt(e.target.value) || 0})}
+                      className="w-24 bg-gray-950 border border-gray-700 rounded-lg px-3 py-2 text-white font-mono text-center focus:outline-none focus:border-purple-500"
+                    />
+                  </div>
+                  
+                  <div className="p-4 bg-gray-900/50 rounded-lg border border-gray-800 flex justify-between items-center">
+                    <div className="w-2/3">
+                      <p className="font-medium text-white">Minimum Cohort Size</p>
+                      <p className="text-sm text-gray-500 mt-1">Required viewers before the agent considers data statistically significant.</p>
+                    </div>
+                    <input 
+                      type="number" 
+                      value={editingConfig.cohort}
+                      onChange={(e) => setEditingConfig({...editingConfig, cohort: parseInt(e.target.value) || 0})}
+                      className="w-24 bg-gray-950 border border-gray-700 rounded-lg px-3 py-2 text-white font-mono text-center focus:outline-none focus:border-purple-500"
+                    />
+                  </div>
+
+                  <div className="flex justify-end pt-2">
+                    <button 
+                      onClick={handleSaveConfig}
+                      disabled={isSavingConfig}
+                      className="bg-purple-600 hover:bg-purple-700 text-white px-6 py-2 rounded-lg font-medium transition-colors flex items-center gap-2 disabled:opacity-50"
+                    >
+                      {isSavingConfig ? <Loader2 className="w-4 h-4 animate-spin"/> : <Settings className="w-4 h-4"/>}
+                      {isSavingConfig ? 'Applying...' : 'Apply Thresholds'}
+                    </button>
                   </div>
                 </div>
               </div>
             </div>
+          </div>
+        )}
+
+        {/* VIEW: ASK CUTBACK (CHAT) */}
+        {activeTab === 'chat' && (
+          <div className="max-w-4xl mx-auto flex flex-col h-[80vh] animate-in fade-in slide-in-from-bottom-4 duration-500">
+            <header className="mb-6">
+              <h2 className="text-3xl font-bold">Ask CUTBACK</h2>
+              <p className="text-gray-500 mt-1">Query your telemetry database using natural language.</p>
+            </header>
+
+            <div className="flex-1 bg-[#141417] border border-gray-800 rounded-t-xl p-6 overflow-y-auto space-y-6">
+              {chatHistory.length === 0 ? (
+                <div className="text-center text-gray-500 mt-20">
+                  <Bot className="w-16 h-16 mx-auto mb-4 opacity-20" />
+                  <p>Try asking: "Which episode has the lowest overall watch duration?"</p>
+                </div>
+              ) : (
+                chatHistory.map((msg, idx) => (
+                  <div key={idx} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                    <div className={`max-w-[80%] p-4 rounded-xl ${msg.role === 'user' ? 'bg-red-600 text-white' : 'bg-gray-800 text-gray-200 border border-gray-700'}`}>
+                      {msg.role === 'user' ? msg.content : (
+                        <div className="prose prose-invert prose-sm"><ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown></div>
+                      )}
+                    </div>
+                  </div>
+                ))
+              )}
+              {isChatting && (
+                <div className="flex justify-start">
+                  <div className="bg-gray-800 border border-gray-700 p-4 rounded-xl flex items-center gap-3">
+                    <Loader2 className="w-4 h-4 animate-spin text-red-500" />
+                    <span className="text-sm text-gray-400">Agent querying ClickHouse...</span>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <form onSubmit={handleChatSubmit} className="bg-[#141417] border-x border-b border-gray-800 rounded-b-xl p-4 flex gap-4">
+              <input 
+                type="text" 
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder="Ask a question about your audience data..."
+                className="flex-1 bg-gray-900 border border-gray-700 rounded-lg px-4 py-2 text-white focus:outline-none focus:border-red-500 transition-colors"
+                disabled={isChatting}
+              />
+              <button 
+                type="submit" 
+                disabled={isChatting || !chatInput.trim()}
+                className="bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white px-6 py-2 rounded-lg font-medium transition-colors flex items-center gap-2"
+              >
+                <Send className="w-4 h-4" /> Send
+              </button>
+            </form>
           </div>
         )}
 

@@ -82,3 +82,106 @@ async def run_investigation(episode_id: str) -> str:
             final_response = "".join(p.text for p in event.content.parts if p.text)
 
     return final_response
+
+async def run_chat_query(user_query: str) -> str:
+    print(f"\n[CHAT AGENT START] Query: '{user_query}'")
+
+    mcp_cmd = os.path.abspath(r"mcp_venv\Scripts\mcp-clickhouse.exe")
+
+    mcp_toolset = McpToolset(
+        connection_params=StdioConnectionParams(
+            server_params=StdioServerParameters(
+                command=mcp_cmd,
+                args=[],
+                env={
+                    "CLICKHOUSE_HOST": os.getenv("CLICKHOUSE_HOST"),
+                    "CLICKHOUSE_USER": os.getenv("CLICKHOUSE_USER", "default"),
+                    "CLICKHOUSE_PASSWORD": os.getenv("CLICKHOUSE_PASSWORD"),
+                    "CLICKHOUSE_PORT": str(os.getenv("CLICKHOUSE_PORT", "8443")),
+                },
+            ),
+            timeout=30,
+        )
+    )
+
+    chat_agent = LlmAgent(
+        model="gemini-2.5-flash",
+        name="cutback_conversational_analyst",
+        instruction=(
+            "You are CUTBACK, a conversational Audience Intelligence AI for a streaming studio. "
+            "You have access to the studio's ClickHouse database via MCP tools. "
+            "The database contains tables like `viewing_events` (columns: event_id, viewer_id, episode_id, scene_id, timestamp, watch_duration, device, viewer_type). "
+            "When the user asks a question, determine the correct SQL query, execute it using your tools, and provide a clear, data-driven answer. "
+            "Always format your response cleanly in Markdown. If you don't know the answer, explain what data you tried to query."
+        ),
+        tools=[mcp_toolset]
+    )
+
+    app_name = "cutback_app"
+    user_id = "producer_shivam"
+    session_id = "chat_session_global"
+
+    session_service = InMemorySessionService()
+    await session_service.create_session(app_name=app_name, user_id=user_id, session_id=session_id)
+
+    runner = Runner(agent=chat_agent, app_name=app_name, session_service=session_service)
+    content = types.Content(role="user", parts=[types.Part(text=user_query)])
+    final_response = "I couldn't process that request."
+    
+    async for event in runner.run_async(user_id=user_id, session_id=session_id, new_message=content):
+        if event.is_final_response() and event.content and event.content.parts:
+            final_response = "".join(p.text for p in event.content.parts if p.text)
+
+    return final_response
+
+
+async def run_intervention_analysis(episode_id: str) -> str:
+    print(f"\n[INTERVENTION AGENT START] Evaluating fix for {episode_id}")
+
+    mcp_cmd = os.path.abspath(r"mcp_venv\Scripts\mcp-clickhouse.exe")
+
+    mcp_toolset = McpToolset(
+        connection_params=StdioConnectionParams(
+            server_params=StdioServerParameters(
+                command=mcp_cmd,
+                args=[],
+                env={
+                    "CLICKHOUSE_HOST": os.getenv("CLICKHOUSE_HOST"),
+                    "CLICKHOUSE_USER": os.getenv("CLICKHOUSE_USER", "default"),
+                    "CLICKHOUSE_PASSWORD": os.getenv("CLICKHOUSE_PASSWORD"),
+                    "CLICKHOUSE_PORT": str(os.getenv("CLICKHOUSE_PORT", "8443")),
+                },
+            ),
+            timeout=30,
+        )
+    )
+
+    intervention_agent = LlmAgent(
+        model="gemini-2.5-flash",
+        name="cutback_intervention_evaluator",
+        instruction=(
+            f"You are CUTBACK's A/B Testing Evaluator. The engineering team just deployed a fix for {episode_id}. "
+            "1. Query `viewing_events` for this episode. Group the average `watch_duration` by `viewer_type` AND `scene_id`. "
+            "2. Note that the original broken cohort is labeled 'New' or 'Legacy', while the healthy fixed cohort we just injected is labeled 'Post-Fix'. "
+            "3. Write a brief, punchy validation report comparing the pre-fix vs post-fix retention for the problematic scenes. "
+            "Output MUST be in Markdown. Provide the exact watch duration numbers for both cohorts to prove the intervention was successful."
+        ),
+        tools=[mcp_toolset]
+    )
+
+    app_name = "cutback_app"
+    user_id = "producer_shivam"
+    session_id = f"intervention_{episode_id}"
+
+    session_service = InMemorySessionService()
+    await session_service.create_session(app_name=app_name, user_id=user_id, session_id=session_id)
+
+    runner = Runner(agent=intervention_agent, app_name=app_name, session_service=session_service)
+    content = types.Content(role="user", parts=[types.Part(text=f"Evaluate the Post-Fix A/B telemetry for {episode_id}.")])
+    
+    final_response = "Evaluation failed."
+    async for event in runner.run_async(user_id=user_id, session_id=session_id, new_message=content):
+        if event.is_final_response() and event.content and event.content.parts:
+            final_response = "".join(p.text for p in event.content.parts if p.text)
+
+    return final_response
