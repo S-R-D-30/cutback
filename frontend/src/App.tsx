@@ -82,27 +82,35 @@ function App() {
   const [showPrediction, setShowPrediction] = useState<boolean>(false);
   // const [whatIf, setWhatIf] = useState({ suspense: false, conflict: false, twist: false, pacing: false, dialogue: false, payoff: false });
 
-  const [features, setFeatures] = useState<InterventionFeature[]>([{ id: 'suspense', name: 'Inject Suspense Beat', weight: 25 }, { id: 'conflict', name: 'Resolve Character Conflict', weight: 20 }, { id: 'pacing', name: 'Increase Scene Pacing', weight: 15 },]);
+  const [features, setFeatures] = useState<InterventionFeature[]>([]);
   const [activeFeatures, setActiveFeatures] = useState<Record<string, boolean>>({});
   const [newFeatureName, setNewFeatureName] = useState('');
   const [newFeatureWeight, setNewFeatureWeight] = useState(20);
   
   // Initial Fetch & SSE Setup
   useEffect(() => {
-    // Fetch episodes and config
+    // Fetch episodes, persisted configuration, and persisted intervention registry
     Promise.all([
       fetch(`${API_BASE_URL}/api/episodes`),
-      fetch(`${API_BASE_URL}/api/config`)
+      fetch(`${API_BASE_URL}/api/config`),
+      fetch(`${API_BASE_URL}/api/interventions`)
     ])
-    .then(async ([epRes, confRes]) => {
+    .then(async ([epRes, confRes, interventionRes]) => {
+      if (!epRes.ok) throw new Error(`Episodes request failed: ${epRes.status}`);
+      if (!confRes.ok) throw new Error(`Configuration request failed: ${confRes.status}`);
+      if (!interventionRes.ok) throw new Error(`Intervention registry request failed: ${interventionRes.status}`);
+
       const epData = await epRes.json();
       const confData = await confRes.json();
+      const interventionData = await interventionRes.json();
+
       setAvailableEpisodes(epData.episodes);
       setConfig(confData);
       setEditingConfig({
         sensitivity: confData.thresholds.retentionDropSensitivity,
         cohort: confData.thresholds.minimumCohortSize
-      }); 
+      });
+      setFeatures(interventionData.interventions || []);
       setSelectedEpisode(prev => (!prev && epData.episodes.length > 0) ? epData.episodes[epData.episodes.length - 1] : prev);
     })
     .catch(err => console.error("Failed initial fetch", err));
@@ -178,23 +186,95 @@ function App() {
   const handleSaveConfig = async () => {
     setIsSavingConfig(true);
     setSaveSuccess(false);
+
     try {
       const response = await fetch(`${API_BASE_URL}/api/config`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ 
+        body: JSON.stringify({
           retentionDropSensitivity: editingConfig.sensitivity,
           minimumCohortSize: editingConfig.cohort
         }),
       });
-      if (response.ok) {
-        setSaveSuccess(true);
-        setTimeout(() => setSaveSuccess(false), 3000); // Hide success message after 3s
+
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        throw new Error(data.detail || `Configuration save failed: ${response.status}`);
       }
+
+      // Refresh from the database response so the UI always reflects persisted values.
+      if (data.thresholds) {
+        setConfig(prev => prev ? { ...prev, thresholds: data.thresholds } : prev);
+        setEditingConfig({
+          sensitivity: data.thresholds.retentionDropSensitivity,
+          cohort: data.thresholds.minimumCohortSize
+        });
+      }
+
+      setSaveSuccess(true);
+      setTimeout(() => setSaveSuccess(false), 3000);
     } catch (err) {
       console.error("Failed to save config", err);
+      setError(err instanceof Error ? err.message : "Failed to save configuration.");
     } finally {
       setIsSavingConfig(false);
+    }
+  };
+
+  const handleAddIntervention = async () => {
+    const trimmedName = newFeatureName.trim();
+    if (!trimmedName || newFeatureWeight < 0) return;
+
+    const newIntervention: InterventionFeature = {
+      id: `custom_${Date.now()}`,
+      name: trimmedName,
+      weight: newFeatureWeight
+    };
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/interventions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(newIntervention)
+      });
+
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        throw new Error(data.detail || `Failed to add intervention: ${response.status}`);
+      }
+
+      setFeatures(data.interventions || []);
+      setNewFeatureName('');
+      setNewFeatureWeight(20);
+    } catch (err) {
+      console.error("Failed to add intervention", err);
+      setError(err instanceof Error ? err.message : "Failed to add intervention.");
+    }
+  };
+
+  const handleRemoveIntervention = async (id: string) => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/interventions/${encodeURIComponent(id)}`, {
+        method: 'DELETE'
+      });
+
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        throw new Error(data.detail || `Failed to remove intervention: ${response.status}`);
+      }
+
+      setFeatures(data.interventions || []);
+      setActiveFeatures(prev => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    } catch (err) {
+      console.error("Failed to remove intervention", err);
+      setError(err instanceof Error ? err.message : "Failed to remove intervention.");
     }
   };
 
@@ -770,14 +850,16 @@ function App() {
 
                 {/* Existing Parameters List */}
                 <div className="space-y-3">
-                  {features.map((feat) => (
+                  {features.length === 0 ? (
+                    <p className="text-sm text-gray-500">No intervention levers are configured.</p>
+                  ) : features.map((feat) => (
                     <div key={feat.id} className="p-3 bg-gray-900/50 rounded-lg border border-gray-800 flex justify-between items-center">
                       <div>
                         <p className="font-medium text-white text-sm">{feat.name}</p>
                         <span className="text-xs text-amber-400 font-mono">Projected Impact: +{feat.weight}s retention</span>
                       </div>
                       <button
-                        onClick={() => setFeatures(prev => prev.filter(f => f.id !== feat.id))}
+                        onClick={() => handleRemoveIntervention(feat.id)}
                         className="text-xs text-red-400 hover:text-red-300 transition-colors px-2 py-1 bg-red-950/30 border border-red-900/50 rounded"
                       >
                         Remove
@@ -805,13 +887,7 @@ function App() {
                     />
                     <span className="text-xs text-gray-500">sec</span>
                     <button
-                      onClick={() => {
-                        if (!newFeatureName.trim()) return;
-                        const newId = `custom_${Date.now()}`;
-                        setFeatures(prev => [...prev, { id: newId, name: newFeatureName.trim(), weight: newFeatureWeight }]);
-                        setNewFeatureName('');
-                        setNewFeatureWeight(20);
-                      }}
+                      onClick={handleAddIntervention}
                       className="bg-amber-600 hover:bg-amber-700 text-white px-4 py-2 rounded-lg text-sm font-medium transition whitespace-nowrap"
                     >
                       Add Lever

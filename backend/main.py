@@ -15,13 +15,55 @@ from datetime import datetime
 from agent import run_investigation, run_chat_query, run_intervention_analysis
 from typing import List, Dict, Any
 
-# Global System Configuration
-SYSTEM_CONFIG = {
+# Runtime fallback values only. The source of truth is ClickHouse.
+DEFAULT_SYSTEM_CONFIG = {
     "retentionDropSensitivity": 35,
     "minimumCohortSize": 50
 }
 
 app = FastAPI(title="CUTBACK Agent API")
+
+
+def get_clickhouse_client():
+    return clickhouse_connect.get_client(
+        host=os.getenv("CLICKHOUSE_HOST"),
+        port=int(os.getenv("CLICKHOUSE_PORT", 8443)),
+        username=os.getenv("CLICKHOUSE_USER"),
+        password=os.getenv("CLICKHOUSE_PASSWORD"),
+        secure=True
+    )
+
+
+def load_system_config(client):
+    result = client.query(
+        "SELECT retentionDropSensitivity, minimumCohortSize "
+        "FROM cutback_system_config "
+        "WHERE config_id = 1 "
+        "ORDER BY updated_at DESC "
+        "LIMIT 1"
+    )
+    if not result.result_rows:
+        return DEFAULT_SYSTEM_CONFIG.copy()
+
+    row = result.result_rows[0]
+    return {
+        "retentionDropSensitivity": int(row[0]),
+        "minimumCohortSize": int(row[1])
+    }
+
+
+def load_intervention_registry(client):
+    result = client.query(
+        "SELECT id, argMax(name, updated_at) AS name, "
+        "argMax(weight, updated_at) AS weight "
+        "FROM cutback_intervention_registry "
+        "GROUP BY id "
+        "ORDER BY id"
+    )
+    return [
+        {"id": row[0], "name": row[1], "weight": int(row[2])}
+        for row in result.result_rows
+    ]
 
 app.add_middleware(
     CORSMiddleware,
@@ -120,14 +162,24 @@ async def stream_system_overview():
                 # 1. THE LIGHTWEIGHT TRIGGER: Only takes 1 millisecond
                 current_count = client.query("SELECT count() FROM viewing_events").result_rows[0][0]
                 
-                # 2. Only run the heavy analytics if new data arrived!
-                if current_count != last_count:
+                # 2. Load persisted thresholds on every polling cycle so configuration
+                # changes are picked up without restarting the server.
+                system_config = load_system_config(client)
+                config_signature = (
+                    system_config["retentionDropSensitivity"],
+                    system_config["minimumCohortSize"]
+                )
+
+                # Only run heavy analytics if telemetry or configuration changed.
+                if current_count != last_count or config_signature != getattr(event_generator, "_last_config_signature", None):
                     episodes_count = client.query("SELECT count(DISTINCT episode_id) FROM viewing_events").result_rows[0][0]
                     scenes_count = client.query("SELECT count(DISTINCT scene_id) FROM viewing_events").result_rows[0][0]
                     
                     retention_data = client.query(
-                        "SELECT episode_id, scene_id, AVG(watch_duration) as avg_duration "
-                        "FROM viewing_events GROUP BY episode_id, scene_id ORDER BY episode_id, scene_id"
+                        "SELECT episode_id, scene_id, AVG(watch_duration) as avg_duration, "
+                        "uniqExact(viewer_id) as cohort_size "
+                        "FROM viewing_events "
+                        "GROUP BY episode_id, scene_id ORDER BY episode_id, scene_id"
                     ).result_rows
                     
                     alerts = []
@@ -135,26 +187,40 @@ async def stream_system_overview():
                     
                     previous_ep = None
                     previous_duration = None
-                    
+                    previous_cohort_size = None
+
                     for row in retention_data:
-                        ep, scene, duration = row[0], row[1], row[2]
+                        ep, scene, duration, cohort_size = row[0], row[1], row[2], int(row[3])
+
                         if ep == previous_ep and previous_duration is not None:
-                            drop_percentage = ((previous_duration - duration) / previous_duration) * 100
-                            
-                            # Dynamically check against the user's configured sensitivity threshold
-                            if drop_percentage > SYSTEM_CONFIG["retentionDropSensitivity"]:
-                                alerts.append({
-                                    "episode": ep,
-                                    "scene": scene,
-                                    "severity": "CRITICAL" if drop_percentage > 70 else "HIGH",
-                                    "message": f"Audience retention collapse detected (-{round(drop_percentage)}%).",
-                                    "drop": round(drop_percentage)
-                                })
-                                if ep in healthy_episodes:
-                                    healthy_episodes.remove(ep)
-                        
+                            previous_scene_cohort = previous_cohort_size or 0
+
+                            # A sequential drop is significant only when both adjacent
+                            # scene cohorts meet the persisted minimum cohort size.
+                            if (
+                                previous_duration > 0
+                                and cohort_size >= system_config["minimumCohortSize"]
+                                and previous_scene_cohort >= system_config["minimumCohortSize"]
+                            ):
+                                drop_percentage = ((previous_duration - duration) / previous_duration) * 100
+
+                                if drop_percentage > system_config["retentionDropSensitivity"]:
+                                    alerts.append({
+                                        "episode": ep,
+                                        "scene": scene,
+                                        "severity": "CRITICAL" if drop_percentage > 70 else "HIGH",
+                                        "message": (
+                                            f"Audience retention collapse detected (-{round(drop_percentage)}%). "
+                                            f"Cohort size: {cohort_size}."
+                                        ),
+                                        "drop": round(drop_percentage)
+                                    })
+                                    if ep in healthy_episodes:
+                                        healthy_episodes.remove(ep)
+
                         previous_ep = ep
                         previous_duration = duration
+                        previous_cohort_size = cohort_size
 
                     # Construct the payload
                     payload = {
@@ -171,6 +237,8 @@ async def stream_system_overview():
                     yield f"data: {json.dumps(payload)}\n\n"
                     
                     last_count = current_count # Update our trigger
+                    event_generator._last_config_signature = config_signature
+                    event_generator._last_config_signature = config_signature
                 
                 # Wait 2 seconds before checking the trigger again
                 await asyncio.sleep(2)
@@ -187,20 +255,121 @@ class ConfigUpdate(BaseModel):
     retentionDropSensitivity: int
     minimumCohortSize: int
 
+
+class InterventionItem(BaseModel):
+    id: str
+    name: str
+    weight: int
+
+
 @app.get("/api/config")
 def get_configuration():
-    return {
-        "dataSource": "ClickHouse Cloud Analytics",
-        "host": os.getenv("CLICKHOUSE_HOST", "cutback-demo.clickhouse.cloud"),
-        "status": "Live",
-        "thresholds": SYSTEM_CONFIG
-    }
+    try:
+        client = get_clickhouse_client()
+        thresholds = load_system_config(client)
+        return {
+            "dataSource": "ClickHouse Cloud Analytics",
+            "host": os.getenv("CLICKHOUSE_HOST", "cutback-demo.clickhouse.cloud"),
+            "status": "Live",
+            "thresholds": thresholds
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to load configuration: {e}")
+
 
 @app.post("/api/config")
 def update_configuration(new_config: ConfigUpdate):
-    SYSTEM_CONFIG["retentionDropSensitivity"] = new_config.retentionDropSensitivity
-    SYSTEM_CONFIG["minimumCohortSize"] = new_config.minimumCohortSize
-    return {"status": "success", "message": "Configuration updated successfully."}
+    if new_config.retentionDropSensitivity < 0 or new_config.minimumCohortSize < 1:
+        raise HTTPException(
+            status_code=400,
+            detail="Retention sensitivity must be >= 0 and minimum cohort size must be >= 1."
+        )
+
+    try:
+        client = get_clickhouse_client()
+
+        # Persist the singleton configuration row in ClickHouse.
+        client.command(
+            "ALTER TABLE cutback_system_config DELETE WHERE config_id = 1",
+            settings={"mutations_sync": 1}
+        )
+        client.insert(
+            "cutback_system_config",
+            [[1, new_config.retentionDropSensitivity, new_config.minimumCohortSize]],
+            column_names=["config_id", "retentionDropSensitivity", "minimumCohortSize"]
+        )
+
+        persisted = load_system_config(client)
+        return {
+            "status": "success",
+            "message": "Configuration persisted to ClickHouse successfully.",
+            "thresholds": persisted
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to persist configuration: {e}")
+
+
+@app.get("/api/interventions")
+def get_interventions():
+    try:
+        client = get_clickhouse_client()
+        return {"interventions": load_intervention_registry(client)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to load intervention registry: {e}")
+
+
+@app.post("/api/interventions")
+def add_intervention(intervention: InterventionItem):
+    if not intervention.id.strip() or not intervention.name.strip():
+        raise HTTPException(status_code=400, detail="Intervention id and name are required.")
+    if intervention.weight < 0:
+        raise HTTPException(status_code=400, detail="Intervention weight must be >= 0.")
+
+    try:
+        client = get_clickhouse_client()
+        existing = client.query(
+            "SELECT id FROM cutback_intervention_registry WHERE id = {id:String} LIMIT 1",
+            parameters={"id": intervention.id}
+        ).result_rows
+
+        if existing:
+            raise HTTPException(status_code=409, detail="An intervention with this id already exists.")
+
+        client.insert(
+            "cutback_intervention_registry",
+            [[intervention.id, intervention.name.strip(), intervention.weight]],
+            column_names=["id", "name", "weight"]
+        )
+
+        return {
+            "status": "success",
+            "message": "Intervention persisted to ClickHouse successfully.",
+            "interventions": load_intervention_registry(client)
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to persist intervention: {e}")
+
+
+@app.delete("/api/interventions/{intervention_id}")
+def remove_intervention(intervention_id: str):
+    try:
+        client = get_clickhouse_client()
+        client.command(
+            "ALTER TABLE cutback_intervention_registry DELETE WHERE id = {id:String}",
+            parameters={"id": intervention_id},
+            settings={"mutations_sync": 1}
+        )
+
+        return {
+            "status": "success",
+            "message": "Intervention removed from ClickHouse successfully.",
+            "interventions": load_intervention_registry(client)
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to remove intervention: {e}")
+
 
 class ChatRequest(BaseModel):
     query: str
