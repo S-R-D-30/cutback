@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
-import { Activity, AlertTriangle, Search, Loader2, BarChart3, Bot, Tv, LayoutDashboard, Settings, Bell, CheckCircle2, ArrowRight, Database, ShieldCheck, SlidersHorizontal, MessageSquare, Send, Sparkles} from 'lucide-react';
+import { Activity, AlertTriangle, Search, Loader2, BarChart3, Bot, Tv, LayoutDashboard, Settings, Bell, CheckCircle2, ArrowRight, Database, ShieldCheck, SlidersHorizontal, MessageSquare, Send, Sparkles } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, BarChart, Bar } from 'recharts';
@@ -41,6 +41,12 @@ interface ConfigData {
   }
 }
 
+interface InterventionFeature {
+  id: string;
+  name: string;
+  weight: number; // Duration lift in seconds
+}
+
 // Helper to make seconds human-readable (e.g., 349s -> 5m 49s)
 const formatDuration = (seconds: number) => {
   const m = Math.floor(seconds / 60);
@@ -74,6 +80,13 @@ function App() {
   const [experimentOutcome, setExperimentOutcome] = useState<string | null>(null);
 
   const [showPrediction, setShowPrediction] = useState<boolean>(false);
+  // const [whatIf, setWhatIf] = useState({ suspense: false, conflict: false, twist: false, pacing: false, dialogue: false, payoff: false });
+
+  const [features, setFeatures] = useState<InterventionFeature[]>([{ id: 'suspense', name: 'Inject Suspense Beat', weight: 25 }, { id: 'conflict', name: 'Resolve Character Conflict', weight: 20 }, { id: 'pacing', name: 'Increase Scene Pacing', weight: 15 },]);
+  const [activeFeatures, setActiveFeatures] = useState<Record<string, boolean>>({});
+  const [newFeatureName, setNewFeatureName] = useState('');
+  const [newFeatureWeight, setNewFeatureWeight] = useState(20);
+  
   // Initial Fetch & SSE Setup
   useEffect(() => {
     // Fetch episodes and config
@@ -186,68 +199,77 @@ function App() {
   };
 
   const handleDeployFix = async () => {
-    setIsDeployingFix(true);
-    setInterventionReport(null);
-    setDeployStep('initializing');
-    
-    try {
-      // Theatrical delay to read the UI
-      await new Promise(r => setTimeout(r, 1500));
-      setDeployStep('collecting');
-      
-      const response = await fetch(`${API_BASE_URL}/api/deploy-fix`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ episode_id: selectedEpisode }),
-      });
-      if (!response.ok) throw new Error("Failed to deploy fix");
-      
-      setDeployStep('validating');
-      const data = await response.json();
-      setInterventionReport(data.interventionReport);
-      setExperimentOutcome(data.outcome);
-    } catch (err) {
-      console.error(err);
-      setInterventionReport("Failed to run intervention A/B test.");
-    } finally {
-      setIsDeployingFix(false);
-      setDeployStep('');
-    }
-  };
+  setIsDeployingFix(true);
+  setInterventionReport(null);
+  setDeployStep('initializing');
 
-  // Dynamically calculate future trajectory if the prediction toggle is on
+  try {
+    await new Promise(r => setTimeout(r, 1500));
+    setDeployStep('collecting');
+
+    // Collect all active features to pass to backend
+    const appliedList = features.filter(f => activeFeatures[f.id]);
+
+    const response = await fetch(`${API_BASE_URL}/api/deploy-fix`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        episode_id: selectedEpisode,
+        interventions: appliedList
+      }),
+    });
+    if (!response.ok) throw new Error("Failed to deploy fix");
+
+    setDeployStep('validating');
+    const data = await response.json();
+    setInterventionReport(data.interventionReport);
+    setExperimentOutcome(data.outcome);
+  } catch (err) {
+    console.error(err);
+    setInterventionReport("Failed to run intervention A/B test.");
+  } finally {
+    setIsDeployingFix(false);
+    setDeployStep('');
+  }
+};
+
+  // Dynamically calculate future trajectory based on math AND What-If toggles
   const displayChartData = useMemo(() => {
-    if (!chartData || chartData.length === 0) return [];
-    if (!showPrediction) return chartData;
+  if (!chartData || chartData.length === 0) return [];
+  if (!showPrediction) return chartData;
 
-    const extended = [...chartData];
-    const lastPoint = extended[extended.length - 1];
-    const secondLast = extended[extended.length - 2] || lastPoint;
-    
-    // Safely extract retention values with fallbacks for TypeScript
-    const lastRetention = lastPoint.retention ?? 0;
-    const secondLastRetention = secondLast.retention ?? lastRetention;
+  const extended = [...chartData];
+  const lastPoint = extended[extended.length - 1];
+  const secondLast = extended[extended.length - 2] || lastPoint;
 
-    // Calculate the trend (slope)
-    const delta = (lastRetention - secondLastRetention) || 0;
-    
-    // Tie the new line to the last real data point
-    extended[extended.length - 1] = { ...lastPoint, predicted: lastRetention };
+  const lastRetention = lastPoint.retention ?? 0;
+  const secondLastRetention = secondLast.retention ?? lastRetention;
 
-    // Forecast the next 3 scenes
-    for (let i = 1; i <= 3; i++) {
-      const nextVal = Math.max(0, lastRetention + (delta * i)); 
-      const lastSceneNum = parseInt(lastPoint.scene.replace('S', ''));
-      const nextSceneStr = `S${String(lastSceneNum + i).padStart(2, '0')}`;
-      
-      extended.push({
-        scene: nextSceneStr,
-        predicted: nextVal,
-        isPrediction: true
-      });
+  let delta = (lastRetention - secondLastRetention) || 0;
+
+  // DYNAMIC MODIFIERS: Sum up weights of all active configured features
+  features.forEach((feat) => {
+    if (activeFeatures[feat.id]) {
+      delta += feat.weight;
     }
-    return extended;
-  }, [chartData, showPrediction]);
+  });
+
+  extended[extended.length - 1] = { ...lastPoint, predicted: lastRetention };
+
+  for (let i = 1; i <= 3; i++) {
+    const nextVal = Math.min(355, Math.max(0, lastRetention + (delta * i)));
+    const lastSceneNum = parseInt(lastPoint.scene.replace('S', ''));
+    const nextSceneStr = `S${String(lastSceneNum + i).padStart(2, '0')}`;
+
+    extended.push({
+      scene: nextSceneStr,
+      retention: undefined as unknown as number,
+      predicted: nextVal,
+      isPrediction: true
+    });
+  }
+  return extended;
+}, [chartData, showPrediction, activeFeatures, features]);
 
   return (
     <div className="min-h-screen bg-[#0a0a0a] text-gray-100 flex font-sans">
@@ -522,25 +544,11 @@ function App() {
                   )}
                 </div>
 
-                {/* ROW 2: INTELLIGENCE LOG & INTERVENTION LOOP */}
+                {/* ROW 2: INTERVENTION LOOP & INTELLIGENCE LOG */}
                 <div className="bg-[#141417] border border-gray-800 rounded-xl shadow-2xl flex flex-col min-w-0 overflow-hidden">
                   
-                  {/* The AI Report */}
-                  <div className="p-8">
-                    <h3 className="text-2xl font-bold text-white mb-6 flex items-center gap-3">
-                      <Bot className="w-7 h-7 text-red-500" />
-                      Director's Intelligence Log
-                    </h3>
-                    {/* Increased line-height and max-width for better reading layout */}
-                    <div className="prose prose-invert prose-red max-w-4xl text-base text-gray-300 leading-loose prose-p:mb-6 prose-headings:mt-8 prose-strong:text-white">
-                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                        {report}
-                      </ReactMarkdown>
-                    </div>
-                  </div>
-
-                  {/* The A/B Testing Section */}
-                  <div className="bg-[#0f0f11] border-t border-gray-800 p-8">
+                  {/* The A/B Testing Section (Moved Above Log) */}
+                  <div className="bg-[#0f0f11] p-8">
                     <div className="w-full">
                       <h4 className="text-lg font-bold text-white mb-2 flex items-center gap-2">
                         <Settings className="w-5 h-5 text-indigo-500"/>
@@ -548,15 +556,40 @@ function App() {
                       </h4>
                       <p className="text-sm text-gray-400 mb-6">Deploy a simulated engineering fix and autonomously evaluate pre-patch vs. post-patch cohort retention.</p>
                       
-                      {!isDeployingFix && !interventionReport ? (
+                      {/* THE WHAT-IF COMPOSER - Always visible if prediction is active */}
+                      {showPrediction && (
+                        <div className="mb-6 bg-gray-900/50 border border-gray-800 rounded-xl p-5 shadow-inner">
+                          <h5 className="text-sm font-bold text-gray-300 mb-4 flex items-center gap-2">
+                            <Sparkles className="w-4 h-4 text-amber-500"/> Simulate Content Adjustments
+                          </h5>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4">
+                            {features.map((feat) => (
+                              <label key={feat.id} className="flex items-center gap-2 text-sm text-gray-400 cursor-pointer hover:text-gray-200 transition-colors">
+                                <input
+                                  type="checkbox"
+                                  checked={!!activeFeatures[feat.id]}
+                                  onChange={(e) => setActiveFeatures(prev => ({ ...prev, [feat.id]: e.target.checked }))}
+                                  className="rounded bg-gray-800 border-gray-700 text-indigo-500 focus:ring-indigo-500/50 w-4 h-4"
+                                />
+                                {feat.name} <span className="text-xs text-indigo-400 font-mono">(+{feat.weight}s)</span>
+                              </label>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Redo Button visible when not deploying */}
+                      {!isDeployingFix && (
                         <button 
                           onClick={handleDeployFix}
                           className="bg-indigo-600 hover:bg-indigo-700 text-white font-medium px-8 py-3 rounded-lg transition flex items-center gap-2 shadow-lg shadow-indigo-900/20 w-fit"
                         >
-                          <Settings className="w-4 h-4"/> Run Intervention Experiment
+                          <Settings className="w-4 h-4"/> {interventionReport ? 'Run Another Experiment' : 'Run Intervention Experiment'}
                         </button>
-                      ) : isDeployingFix ? (
-                        <div className="bg-gray-900/50 border border-gray-800 rounded-xl p-6 font-mono text-sm text-gray-300 w-full max-w-2xl">
+                      )}
+
+                      {isDeployingFix && (
+                        <div className="mt-6 bg-gray-900/50 border border-gray-800 rounded-xl p-6 font-mono text-sm text-gray-300 w-full max-w-2xl">
                            <div className="flex items-center gap-2 mb-4 text-indigo-400 font-bold uppercase">
                              <Loader2 className="w-4 h-4 animate-spin"/> 
                              {deployStep === 'initializing' ? 'Experiment Initialized' : deployStep === 'collecting' ? 'Collecting Telemetry...' : 'Validating Results...'}
@@ -571,27 +604,21 @@ function App() {
                              </div>
                            )}
                         </div>
-                      ) : (
-                        <div className={`border rounded-xl p-6 shadow-inner w-full ${experimentOutcome === 'SUCCESS' ? 'bg-green-950/30 border-green-900' : experimentOutcome === 'PARTIAL' ? 'bg-yellow-950/30 border-yellow-900' : 'bg-red-950/30 border-red-900'}`}>
+                      )}
+
+                      {!isDeployingFix && interventionReport && (
+                        <div className={`mt-6 border rounded-xl p-6 shadow-inner w-full ${experimentOutcome === 'SUCCESS' ? 'bg-green-950/30 border-green-900' : experimentOutcome === 'PARTIAL' ? 'bg-yellow-950/30 border-yellow-900' : 'bg-red-950/30 border-red-900'}`}>
                           <h4 className={`font-bold mb-4 flex items-center gap-2 text-lg ${experimentOutcome === 'SUCCESS' ? 'text-green-400' : experimentOutcome === 'PARTIAL' ? 'text-yellow-400' : 'text-red-400'}`}>
-                            {experimentOutcome === 'SUCCESS' ? <CheckCircle2 className="w-5 h-5"/> : <AlertTriangle className="w-5 h-5"/>} 
+                            {experimentOutcome === 'SUCCESS' ? <CheckCircle2 className="w-5 h-5"/> : <AlertTriangle className="w-5 h-5"/>}
                             {experimentOutcome === 'SUCCESS' ? 'Result: Intervention Validated' : experimentOutcome === 'PARTIAL' ? 'Result: Partial Improvement' : 'Result: Intervention Failed'}
                           </h4>
                           <div className="prose prose-invert prose-sm text-gray-300 max-w-none overflow-x-auto leading-relaxed">
                              <ReactMarkdown 
-                               remarkPlugins={[remarkGfm]}
-                               components={{
-                                 table: (props) => (
-                                   <div className="mt-4 overflow-x-auto">
-                                     <table className="w-full text-left border-collapse" {...{ ...props, node: undefined }} />
-                                   </div>
-                                 ),
-                                 th: (props) => (
-                                   <th className={`border-b pb-3 pr-4 font-semibold text-xs uppercase tracking-wider ${experimentOutcome === 'SUCCESS' ? 'border-green-800/50 text-green-400' : experimentOutcome === 'PARTIAL' ? 'border-yellow-800/50 text-yellow-400' : 'border-red-800/50 text-red-400'}`} {...{ ...props, node: undefined }} />
-                                 ),
-                                 td: (props) => (
-                                   <td className={`py-3 pr-4 border-b text-sm font-mono ${experimentOutcome === 'SUCCESS' ? 'border-green-900/20 text-green-100' : experimentOutcome === 'PARTIAL' ? 'border-yellow-900/20 text-yellow-100' : 'border-red-900/20 text-red-100'}`} {...{ ...props, node: undefined }} />
-                                 ),
+                               remarkPlugins={[remarkGfm]} 
+                               components={{ 
+                                 table: (props) => <div className="mt-4 overflow-x-auto"><table className="w-full text-left border-collapse" {...{ ...props, node: undefined }} /></div>, 
+                                 th: (props) => <th className={`border-b pb-3 pr-4 font-semibold text-xs uppercase tracking-wider ${experimentOutcome === 'SUCCESS' ? 'border-green-800/50 text-green-400' : experimentOutcome === 'PARTIAL' ? 'border-yellow-800/50 text-yellow-400' : 'border-red-800/50 text-red-400'}`} {...{ ...props, node: undefined }} />, 
+                                 td: (props) => <td className={`py-3 pr-4 border-b text-sm font-mono ${experimentOutcome === 'SUCCESS' ? 'border-green-900/20 text-green-100' : experimentOutcome === 'PARTIAL' ? 'border-yellow-900/20 text-yellow-100' : 'border-red-900/20 text-red-100'}`} {...{ ...props, node: undefined }} /> 
                                }}
                              >
                                 {interventionReport || ''}
@@ -601,7 +628,20 @@ function App() {
                       )}
                     </div>
                   </div>
-                  
+
+                  {/* The AI Report (Moved Below Testing) */}
+                  <div className="border-t border-gray-800 p-8">
+                    <h3 className="text-2xl font-bold text-white mb-6 flex items-center gap-3">
+                      <Bot className="w-7 h-7 text-red-500" />
+                      Director's Intelligence Log
+                    </h3>
+                    <div className="prose prose-invert prose-red max-w-4xl text-base text-gray-300 leading-loose prose-p:mb-6 prose-headings:mt-8 prose-strong:text-white">
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                        {report}
+                      </ReactMarkdown>
+                    </div>
+                  </div>
+
                 </div>
               </div>
             )}
@@ -712,6 +752,69 @@ function App() {
                     >
                       {isSavingConfig ? <Loader2 className="w-4 h-4 animate-spin"/> : <Settings className="w-4 h-4"/>}
                       {isSavingConfig ? 'Applying...' : 'Apply Thresholds'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* INTERVENTION REGISTRY CARD */}
+              <div className="bg-[#141417] border border-gray-800 p-6 rounded-xl space-y-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="text-lg font-semibold flex items-center gap-2 text-white">
+                      <Sparkles className="w-5 h-5 text-amber-400"/> Content Intervention Registry
+                    </h3>
+                    <p className="text-sm text-gray-500 mt-1">Configure narrative levers and retention recovery weights available to the director.</p>
+                  </div>
+                </div>
+
+                {/* Existing Parameters List */}
+                <div className="space-y-3">
+                  {features.map((feat) => (
+                    <div key={feat.id} className="p-3 bg-gray-900/50 rounded-lg border border-gray-800 flex justify-between items-center">
+                      <div>
+                        <p className="font-medium text-white text-sm">{feat.name}</p>
+                        <span className="text-xs text-amber-400 font-mono">Projected Impact: +{feat.weight}s retention</span>
+                      </div>
+                      <button
+                        onClick={() => setFeatures(prev => prev.filter(f => f.id !== feat.id))}
+                        className="text-xs text-red-400 hover:text-red-300 transition-colors px-2 py-1 bg-red-950/30 border border-red-900/50 rounded"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Add Parameter Form */}
+                <div className="pt-3 border-t border-gray-800 flex flex-col sm:flex-row gap-3">
+                  <input
+                    type="text"
+                    placeholder="Intervention Name (e.g. Introduce Cliffhanger)"
+                    value={newFeatureName}
+                    onChange={(e) => setNewFeatureName(e.target.value)}
+                    className="flex-1 bg-gray-950 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-amber-500"
+                  />
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      value={newFeatureWeight}
+                      onChange={(e) => setNewFeatureWeight(parseInt(e.target.value) || 0)}
+                      className="w-20 bg-gray-950 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white font-mono text-center focus:outline-none focus:border-amber-500"
+                      title="Weight in seconds"
+                    />
+                    <span className="text-xs text-gray-500">sec</span>
+                    <button
+                      onClick={() => {
+                        if (!newFeatureName.trim()) return;
+                        const newId = `custom_${Date.now()}`;
+                        setFeatures(prev => [...prev, { id: newId, name: newFeatureName.trim(), weight: newFeatureWeight }]);
+                        setNewFeatureName('');
+                        setNewFeatureWeight(20);
+                      }}
+                      className="bg-amber-600 hover:bg-amber-700 text-white px-4 py-2 rounded-lg text-sm font-medium transition whitespace-nowrap"
+                    >
+                      Add Lever
                     </button>
                   </div>
                 </div>

@@ -13,6 +13,7 @@ import uuid
 import random
 from datetime import datetime
 from agent import run_investigation, run_chat_query, run_intervention_analysis
+from typing import List, Dict, Any
 
 # Global System Configuration
 SYSTEM_CONFIG = {
@@ -213,8 +214,14 @@ async def chat_endpoint(request: ChatRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+class InterventionItem(BaseModel):
+    id: str
+    name: str
+    weight: int
+
 class DeployFixRequest(BaseModel):
     episode_id: str
+    interventions: List[InterventionItem] = []
 
 @app.post("/api/deploy-fix")
 async def deploy_fix(request: DeployFixRequest):
@@ -227,43 +234,82 @@ async def deploy_fix(request: DeployFixRequest):
             secure=True
         )
 
-        # AUTO-CLEANUP: Synchronously delete previous A/B tests for this episode so averages don't mix!
+        # 1. Clean previous Post-Fix cohort for this episode
         client.command(
             f"ALTER TABLE viewing_events DELETE WHERE viewer_type = 'Post-Fix' AND episode_id = '{request.episode_id}'",
             settings={'mutations_sync': 1}
         )
 
-        # 1. Determine the variable outcome of the experiment (60% Success, 20% Partial, 20% Failure)
-        outcome_type = random.choices(["SUCCESS", "PARTIAL", "FAILURE"], weights=[0.6, 0.2, 0.2])[0]
+        # 2. DYNAMIC THRESHOLD CALCULATION
+        # Autonomously discover the "Healthy Baseline" (Max) and "Anomaly Floor" (Min) for this specific episode
+        stats_query = f"""
+            SELECT MAX(avg_dur), MIN(avg_dur) FROM (
+                SELECT scene_id, AVG(watch_duration) as avg_dur 
+                FROM viewing_events 
+                WHERE episode_id = '{request.episode_id}' AND viewer_type = 'New' 
+                GROUP BY scene_id
+            )
+        """
+        stats_result = client.query(stats_query).result_rows[0]
+        
+        baseline_healthy = float(stats_result[0]) if stats_result[0] else 350.0
+        baseline_broken = float(stats_result[1]) if stats_result[1] else 35.0
 
+        # Define dynamic percentage thresholds (90% for success, 30% for partial)
+        success_threshold = baseline_healthy * 0.90
+        partial_threshold = baseline_healthy * 0.30
+
+        # 3. MATHEMATICAL SIMULATION
+        total_added_weight = sum(item.weight for item in request.interventions)
+        
+        # Add custom weights to the actual dynamic anomaly floor
+        simulated_duration = min(baseline_healthy, baseline_broken + total_added_weight)
+
+        # Autonomously determine outcome based on dynamic thresholds
+        if simulated_duration >= success_threshold:
+            outcome_type = "SUCCESS"
+        elif simulated_duration >= partial_threshold:
+            outcome_type = "PARTIAL"
+        else:
+            outcome_type = "FAILURE"
+
+        # 4. Generate the 1,000 synthetic viewers
         events = []
-        # Inject the treatment cohort for the problematic scenes (S07 to S10)
-        for i in range(7, 11):
+        for i in range(1, 11):
             scene_id = f"{request.episode_id}_S{i:02d}"
             for _ in range(100):
-                if outcome_type == "SUCCESS":
-                    duration = random.randint(340, 360)  # Fully recovered
-                elif outcome_type == "PARTIAL":
-                    duration = random.randint(45, 65)    # Slight bump from ~38s
-                else: # FAILURE
-                    duration = random.randint(25, 38)    # No improvement or worse
-                
+                # Apply healthy baseline to early scenes, simulated duration to broken scenes (S07+)
+                if i < 7:
+                    duration = baseline_healthy + random.randint(-5, 5)
+                else:
+                    duration = simulated_duration + random.randint(-5, 5)
+
+                duration = max(0, min(baseline_healthy, duration)) # Ensure realistic boundaries
+
                 events.append([
-                    uuid.uuid4(), 
-                    f"POSTFIX_{uuid.uuid4().hex[:8]}", 
-                    request.episode_id, 
-                    scene_id, 
-                    datetime.now(), 
-                    duration, 
-                    random.choice(['Mobile', 'TV']), 
+                    uuid.uuid4(),
+                    f"POSTFIX_{uuid.uuid4().hex[:8]}",
+                    request.episode_id,
+                    scene_id,
+                    datetime.now(),
+                    duration,
+                    random.choice(['Mobile', 'TV']),
                     'Post-Fix'
                 ])
+
+        client.insert(
+            'viewing_events',
+            events,
+            column_names=['event_id', 'viewer_id', 'episode_id', 'scene_id', 'timestamp', 'watch_duration', 'device', 'viewer_type']
+        )
+
+        # 5. Pass dynamic baseline and intervention names to the agent
+        applied_names = [item.name for item in request.interventions]
         
-        client.insert('viewing_events', events, column_names=['event_id', 'viewer_id', 'episode_id', 'scene_id', 'timestamp', 'watch_duration', 'device', 'viewer_type'])
-        
-        # 2. Run the Evaluation Agent
-        intervention_report = await run_intervention_analysis(request.episode_id)
+        # We now pass the dynamic baseline_healthy so the AI knows what "Success" looks like
+        intervention_report = await run_intervention_analysis(request.episode_id, applied_names, baseline_healthy)
 
         return {"status": "success", "interventionReport": intervention_report, "outcome": outcome_type}
     except Exception as e:
+        print(f"Deployment Error: {e}")
         raise HTTPException(status_code=500, detail=str(e))

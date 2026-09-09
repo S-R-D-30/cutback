@@ -9,6 +9,7 @@ from mcp import StdioServerParameters
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
+from datetime import datetime
 
 load_dotenv()
 
@@ -136,8 +137,14 @@ async def run_chat_query(user_query: str) -> str:
     return final_response
 
 
-async def run_intervention_analysis(episode_id: str) -> str:
+# UPDATE THE FUNCTION SIGNATURE TO ACCEPT A SECOND ARGUMENT
+async def run_intervention_analysis(episode_id: str, applied_interventions: list = None, healthy_baseline: float = 350.0) -> str:
     print(f"\n[INTERVENTION AGENT START] Evaluating fix for {episode_id}")
+    
+    tweak_summary = ", ".join(applied_interventions) if applied_interventions else "Baseline engineering hotfix"
+    
+    # Format to an integer for clean prompt reading (e.g., 350 instead of 350.482)
+    target_baseline = int(healthy_baseline)
 
     mcp_cmd = os.path.abspath(r"mcp_venv\Scripts\mcp-clickhouse.exe")
 
@@ -160,12 +167,13 @@ async def run_intervention_analysis(episode_id: str) -> str:
     intervention_agent = LlmAgent(
         model="gemini-2.5-flash",
         name="cutback_intervention_evaluator",
+        # 2. Inject the dynamic target_baseline into the strict formatting prompt
         instruction=(
             f"You are CUTBACK's A/B Testing Evaluator. The engineering team deployed a simulated fix for {episode_id}. "
             "1. Query `viewing_events` for this episode to calculate the average `watch_duration`, grouping by `scene_id` AND `viewer_type` ('New' vs 'Post-Fix'). "
-            "2. Evaluate the outcome for the broken scenes. Use this exact logic: "
-            "   - SUCCESS: Post-Fix average fully recovered to ~350s. "
-            "   - PARTIAL IMPROVEMENT: Post-Fix improved over 'New' but remains significantly below 350s. "
+            f"2. Evaluate the outcome for the broken scenes using the episode's healthy baseline of ~{target_baseline}s: "
+            f"   - SUCCESS: Post-Fix average fully recovered to ~{target_baseline}s. "
+            f"   - PARTIAL IMPROVEMENT: Post-Fix improved over 'New' but remains significantly below {target_baseline}s. "
             "   - FAILURE: Post-Fix is equal to or worse than the 'New' cohort. "
             "3. Write a brief validation report. DO NOT output a separate 'Outcome Summary' list. "
             "4. You MUST provide a single Markdown table structured EXACTLY with these four columns. Place your evaluation (Success, Partial, or Failure) directly in the 'Remark' column: "
@@ -174,15 +182,17 @@ async def run_intervention_analysis(episode_id: str) -> str:
         tools=[mcp_toolset]
     )
 
+    # ... keep the rest of the function exactly the same ...
+
     app_name = "cutback_app"
     user_id = "producer_shivam"
-    session_id = f"intervention_{episode_id}"
+    session_id = f"intervention_{episode_id}_{datetime.now().strftime('%H%M%S')}"
 
     session_service = InMemorySessionService()
     await session_service.create_session(app_name=app_name, user_id=user_id, session_id=session_id)
 
     runner = Runner(agent=intervention_agent, app_name=app_name, session_service=session_service)
-    content = types.Content(role="user", parts=[types.Part(text=f"Evaluate the Post-Fix A/B telemetry for {episode_id}.")])
+    content = types.Content(role="user", parts=[types.Part(text=f"Evaluate the Post-Fix cohort retention for {episode_id}.")])
 
     final_response = "Evaluation failed."
     async for event in runner.run_async(user_id=user_id, session_id=session_id, new_message=content):
